@@ -1588,6 +1588,10 @@ impl Workspace {
             .p_1()
             .gap_0p5();
         if state.rows.is_empty() {
+            let new_note_hint = format!(
+                "Noch keine Notizen. „Notiz“ oben links oder {}-Shift-N legt eine an.",
+                modifier_name()
+            );
             let hint = if state.show_trash {
                 "Der Papierkorb ist leer."
             } else if !state.search.read(cx).value().trim().is_empty() {
@@ -1597,14 +1601,14 @@ impl Workspace {
             } else if state.folder_filter.is_some() {
                 "Dieser Ordner ist leer. „Notiz“ oben links legt hier eine an."
             } else {
-                "Noch keine Notizen. „Notiz“ oben links oder Cmd-Shift-N legt eine an."
+                new_note_hint.as_str()
             };
             list = list.child(
                 div()
                     .p_2()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(hint),
+                    .child(hint.to_string()),
             );
         }
         for (ix, row) in state.rows.iter().enumerate() {
@@ -1732,6 +1736,7 @@ impl Workspace {
                     .role(Role::ListItem)
                     .aria_label(row.title.clone())
                     .aria_selected(selected)
+                    .keyboard_row(cx)
                     .w_full()
                     .gap_1()
                     .px_3()
@@ -2087,12 +2092,48 @@ impl Workspace {
     }
 }
 
+/// „Cmd“ auf macOS, sonst „Strg“ – passend zu den `secondary-`-Tastenkürzeln.
+pub(crate) fn modifier_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Strg"
+    }
+}
+
+/// Zeile als Tab-Stopp mit sichtbarem Fokusrahmen; Enter/Space löst den Klick aus, Auf/Ab
+/// springt zur vorigen/nächsten Zeile.
+pub(crate) trait KeyboardRow: StatefulInteractiveElement + Styled + Sized {
+    fn keyboard_row(self, cx: &App) -> Self {
+        let ring = cx.theme().ring;
+        self.focusable()
+            .tab_stop(true)
+            .border_1()
+            .border_color(cx.theme().transparent)
+            .focus_visible(move |style| style.border_color(ring))
+            .on_key_down(|event, window, cx| match event.keystroke.key.as_str() {
+                "down" => {
+                    cx.stop_propagation();
+                    window.focus_next(cx)
+                }
+                "up" => {
+                    cx.stop_propagation();
+                    window.focus_prev(cx)
+                }
+                _ => {}
+            })
+    }
+}
+
+impl<E: StatefulInteractiveElement + Styled> KeyboardRow for E {}
+
 /// Zeile der Navigation (Ansicht, Ordner, Tag).
 fn nav_row(id: impl Into<ElementId>, depth: usize, selected: bool, cx: &App) -> Stateful<Div> {
     h_flex()
         .id(id)
         .role(Role::ListItem)
         .aria_selected(selected)
+        .keyboard_row(cx)
         .w_full()
         .gap_2()
         .pl(px(8. + 14. * depth as f32))

@@ -12,7 +12,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::{IGNORED_DIRS, OpenQuick, Workspace};
+use crate::{
+    BackupNow, ChooseVault, ExportNotesHtml, IGNORED_DIRS, NoteToWorkspace, OpenQuick, RevealVault,
+    SelectionToNote, Workspace,
+};
 
 /// So viele Treffer sieht man auf einmal.
 const VISIBLE: usize = 9;
@@ -25,7 +28,24 @@ pub enum Target {
     File(PathBuf),
     /// Neue Notiz mit diesem Titel.
     NewNote(String),
+    /// Befehl, der sonst nur im Menü steht (Linux/Windows haben keine Menüleiste im Fenster).
+    Command(usize),
 }
+
+/// Befehle ohne Tastenkürzel, über Schnellöffner erreichbar: Name und Aktion.
+type Command = (&'static str, fn() -> Box<dyn Action>);
+const COMMANDS: [Command; 6] = [
+    ("Auswahl als Notiz", || Box::new(SelectionToNote)),
+    ("Notiz im Workspace speichern …", || {
+        Box::new(NoteToWorkspace)
+    }),
+    ("Notizordner wählen …", || Box::new(ChooseVault)),
+    ("Notizordner zeigen", || Box::new(RevealVault)),
+    ("Notizordner als HTML exportieren …", || {
+        Box::new(ExportNotesHtml)
+    }),
+    ("Backup jetzt erstellen", || Box::new(BackupNow)),
+];
 
 #[derive(Clone, Debug)]
 pub struct Item {
@@ -155,8 +175,13 @@ impl Workspace {
         if let Some(root) = &self.root {
             all.extend(collect_files(root));
         }
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Notiz oder Datei öffnen …"));
+        all.extend(COMMANDS.iter().enumerate().map(|(ix, (label, _))| Item {
+            label: (*label).into(),
+            detail: "Befehl".into(),
+            target: Target::Command(ix),
+        }));
+        let input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Notiz, Datei oder Befehl öffnen …"));
         let subscription =
             cx.subscribe(&input, |this: &mut Workspace, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -223,6 +248,7 @@ impl Workspace {
         };
         self.close_quick(window, cx);
         match item.target {
+            Target::Command(ix) => window.dispatch_action(COMMANDS[ix].1(), cx),
             Target::Note(id) => self.open_note(id, window, cx),
             Target::File(path) => self.open_file(path, window, cx),
             Target::NewNote(title) => {

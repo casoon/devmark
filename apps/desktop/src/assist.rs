@@ -246,7 +246,10 @@ impl HoverProvider for WritingAssist {
                 index.iter().find(|(i, _)| *i == id).map(|(_, t)| t.clone())
             });
             let value = match title {
-                Some(title) => format!("Notiz **{title}** – Cmd-Klick öffnet sie."),
+                Some(title) => format!(
+                    "Notiz **{title}** – {}-Klick öffnet sie.",
+                    crate::notes_ui::modifier_name()
+                ),
                 None => format!(
                     "Keine Notiz „{}“ gefunden (gelöscht oder im Papierkorb?).",
                     link.target

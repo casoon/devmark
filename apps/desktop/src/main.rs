@@ -354,6 +354,8 @@ struct NewDocForm {
     syntax: Syntax,
     title: Entity<InputState>,
     author: Entity<InputState>,
+    /// Ein Fokusziel je Dokumenttyp: Radiogruppe mit einem Tab-Stopp und Pfeiltasten.
+    type_focus: Vec<FocusHandle>,
 }
 
 /// Live-Vorschau: gerenderte Seiten des aktiven Markdown-/Typst-Dokuments.
@@ -1262,6 +1264,7 @@ impl Workspace {
             syntax: Syntax::Markdown,
             title,
             author,
+            type_focus: DocType::ALL.iter().map(|_| cx.focus_handle()).collect(),
         });
         cx.notify();
     }
@@ -2049,9 +2052,19 @@ impl Workspace {
             compact,
         } = segment;
         let theme = cx.theme();
-        let (muted, foreground) = (theme.muted_foreground, theme.foreground);
+        let (muted, foreground, accent) = (theme.muted_foreground, theme.foreground, theme.accent);
         h_flex()
             .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_toggled(if active {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |style| style.bg(accent).text_color(foreground))
             .flex_none()
             .gap_1p5()
             .h(px(30.))
@@ -2412,11 +2425,29 @@ impl Workspace {
         let mut types = v_flex().gap_1();
         for (ix, &doc_type) in DocType::ALL.iter().enumerate() {
             let selected = form.doc_type == doc_type;
+            let ring = cx.theme().ring;
             types = types.child(
                 div()
                     .id(("doc-type", ix))
                     // Auswahlliste für Screenreader und Bedienungshilfen.
                     .role(Role::RadioButton)
+                    .track_focus(&form.type_focus[ix])
+                    .tab_stop(selected)
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        let last = DocType::ALL.len() - 1;
+                        let next = match event.keystroke.key.as_str() {
+                            "down" | "right" => (ix + 1).min(last),
+                            "up" | "left" => ix.saturating_sub(1),
+                            _ => return,
+                        };
+                        cx.stop_propagation();
+                        if let Some(form) = this.new_doc.as_mut() {
+                            form.doc_type = DocType::ALL[next];
+                            form.type_focus[next].focus(window, cx);
+                            cx.notify();
+                        }
+                    }))
+                    .focus_visible(move |style| style.border_color(ring))
                     .aria_label(doc_type.label())
                     .aria_description(doc_type.description())
                     .aria_toggled(if selected {
@@ -2576,6 +2607,11 @@ impl Workspace {
             };
             Tab::new()
                 .label(label)
+                .aria_label(if buffer.dirty && buffer.note_id.is_none() {
+                    format!("{} (nicht gespeichert)", buffer.label())
+                } else {
+                    buffer.label()
+                })
                 .when(self.is_outside(buffer), |tab| {
                     tab.prefix(
                         Icon::new(AssetIcon::FileSymlink)
@@ -3175,6 +3211,8 @@ fn warm_theme(cx: &mut App) {
             // Teal auch im Dunkeln; Überschriften im Editor heller, damit sie lesbar bleiben.
             set_accent(theme, 0x0f766e, 0x14857b, 0x115e59);
             set_heading_color(theme, "#2dd4bf");
+            // Rand von Eingabefeldern mit mindestens 3:1 zum Grund (nur `input`, nicht `border`).
+            theme.input = rgb(0x8a837d).into();
             return;
         }
         // Warme Grautöne aus dem Entwurf.
@@ -3189,6 +3227,7 @@ fn warm_theme(cx: &mut App) {
         theme.sidebar_border = rgb(0xe7e5e4).into();
         theme.title_bar_border = rgb(0xe7e5e4).into();
         theme.muted_foreground = rgb(0x6b645f).into();
+        theme.input = rgb(0x78716c).into();
         // Eine Akzentfarbe für Hauptaktionen (PDF, Anlegen), aktive Schalter und Überschriften.
         set_accent(theme, 0x0f766e, 0x115e59, 0x134e4a);
         set_heading_color(theme, "#0f766e");
@@ -3369,7 +3408,7 @@ fn main() -> std::process::ExitCode {
                 MenuItem::action("Papierkorb", ToggleTrash),
                 MenuItem::action("Versionsverlauf", ShowHistory),
                 MenuItem::separator(),
-                MenuItem::action("Notizordner im Finder zeigen", RevealVault),
+                MenuItem::action("Notizordner zeigen", RevealVault),
                 MenuItem::action("Notizordner wählen …", ChooseVault),
                 MenuItem::action("Notizordner als HTML exportieren …", ExportNotesHtml),
                 MenuItem::action("Backup jetzt erstellen", BackupNow),
