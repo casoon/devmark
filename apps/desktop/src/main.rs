@@ -254,6 +254,8 @@ struct Buffer {
     saved_at: Option<i64>,
     /// Wortzahl, Gliederung, Tags – nur bei Markdown/Typst.
     stats: DocStats,
+    /// Verzögerte Neuberechnung von `stats` nach Eingaben.
+    stats_task: Task<()>,
     /// Blockansicht (nur Markdown-Notizen), solange sie eingeschaltet ist.
     blocks: Option<blocks_ui::BlockView>,
 }
@@ -383,6 +385,8 @@ struct PreviewWarning {
 /// Vorschau-Auflösung: 1,5 Pixel pro Punkt ist auf Retina scharf genug und schnell.
 const PREVIEW_PIXEL_PER_PT: f64 = 1.5;
 const PREVIEW_MAX_PAGES: usize = 60;
+/// Pause nach der letzten Eingabe, bevor Wortzahl und Gliederung neu berechnet werden.
+const STATS_DELAY: Duration = Duration::from_millis(200);
 
 /// Dateibaum, der Ordner erst beim Aufklappen liest – große oder geschützte Ordner
 /// (macOS: Dokumente, Schreibtisch) blockieren so den Start nicht.
@@ -761,6 +765,7 @@ impl Workspace {
             tabstops: None,
             saved_at,
             stats,
+            stats_task: Task::ready(()),
             blocks: None,
         });
         pane.active = pane.buffers.len() - 1;
@@ -772,12 +777,23 @@ impl Workspace {
     fn editor_changed(&mut self, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
         self.track_placeholders(editor, cx);
         let mut note_id = None;
-        let text = editor.read(cx).value();
         if let Some(buffer) = self.buffer_for_editor(editor) {
             buffer.dirty = true;
             note_id = buffer.note_id.clone();
             if let Some(syntax) = buffer.syntax {
-                buffer.stats = DocStats::of(syntax, &text, note_id.is_some());
+                let is_note = note_id.is_some();
+                let editor = editor.clone();
+                buffer.stats_task = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(STATS_DELAY).await;
+                    this.update(cx, |this, cx| {
+                        let text = editor.read(cx).value();
+                        if let Some(buffer) = this.buffer_for_editor(&editor) {
+                            buffer.stats = DocStats::of(syntax, &text, is_note);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                });
             }
         }
         if let Some(note_id) = note_id {
@@ -1038,10 +1054,8 @@ impl Workspace {
         let Some(syntax) = buffer.syntax else {
             return;
         };
-        let mut source = buffer.editor.read(cx).value().to_string();
-        if buffer.note_id.is_some() {
-            source = devmark_notes::strip_note_links(&source);
-        }
+        let editor = buffer.editor.clone();
+        let is_note = buffer.note_id.is_some();
         let path = buffer.path.clone();
         let pdf_name = if buffer.note_id.is_some() {
             format!("{}.pdf", buffer.label())
@@ -1053,10 +1067,17 @@ impl Workspace {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
+            let Ok(mut source) = this.update(cx, |_, cx| editor.read(cx).value().to_string())
+            else {
+                return;
+            };
             let render_path = path.clone();
             let (result, mut warnings, elapsed) = cx
                 .background_spawn(async move {
                     let started = Instant::now();
+                    if is_note {
+                        source = devmark_notes::strip_note_links(&source);
+                    }
                     let mut warnings = Vec::new();
                     let (typst, main_path) = match syntax {
                         Syntax::Markdown => {

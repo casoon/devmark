@@ -79,6 +79,8 @@ pub struct NotesState {
     pub history: Option<(String, Vec<Revision>)>,
     /// Alle aktiven Notizen (id, Titel) für `[[…]]`-Verknüpfungen im Editor.
     pub index: NoteIndex,
+    /// Ein Ordnerabgleich im Hintergrund läuft.
+    pub rescanning: bool,
     pub folders: Vec<Folder>,
     /// Ausgewählter Ordner; `None` = alle Notizen. Neue Notizen landen darin.
     pub folder_filter: Option<String>,
@@ -248,7 +250,7 @@ impl NotesState {
             &search,
             |this: &mut Workspace, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.refresh_notes(cx);
+                    this.refresh_note_rows(cx);
                 }
             },
         );
@@ -268,6 +270,7 @@ impl NotesState {
             tag_filter: None,
             history: None,
             index: Rc::default(),
+            rescanning: false,
             folders: Vec::new(),
             folder_filter: None,
             renaming: None,
@@ -352,18 +355,59 @@ impl Workspace {
         let Some(state) = self.notes.as_mut() else {
             return;
         };
-        match state.notes.rescan() {
-            Ok(true) => {
-                self.refresh_notes(cx);
-                self.reload_clean_notes(window, cx);
-            }
-            Ok(false) => {}
-            Err(err) => window.push_notification(
-                Notification::error(format!("Notizordner konnte nicht gelesen werden: {err}")),
-                cx,
-            ),
+        if state.rescanning {
+            return;
         }
-        self.notify_unreadable(window, cx);
+        let known = match state.notes.known_state() {
+            Ok(known) => known,
+            Err(err) => {
+                window.push_notification(
+                    Notification::error(format!("Notizordner konnte nicht gelesen werden: {err}")),
+                    cx,
+                );
+                return;
+            }
+        };
+        state.rescanning = true;
+        let root = state.notes.root().to_path_buf();
+        let task = cx.background_spawn(async move { devmark_notes::scan_vault(&root, &known) });
+        cx.spawn_in(window, async move |this, cx| {
+            let scan = task.await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(state) = this.notes.as_mut() else {
+                    return;
+                };
+                state.rescanning = false;
+                let scan = match scan {
+                    Ok(scan) => scan,
+                    Err(err) => {
+                        window.push_notification(
+                            Notification::error(format!(
+                                "Notizordner konnte nicht gelesen werden: {err}"
+                            )),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                match state.notes.apply_scan(scan) {
+                    Ok(true) => {
+                        this.refresh_notes(cx);
+                        this.reload_clean_notes(window, cx);
+                    }
+                    Ok(false) => {}
+                    Err(err) => window.push_notification(
+                        Notification::error(format!(
+                            "Notizordner konnte nicht gelesen werden: {err}"
+                        )),
+                        cx,
+                    ),
+                }
+                this.notify_unreadable(window, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Offene Notizen ohne ungesicherte Eingaben auf den Stand der Datei bringen (z. B. nach
@@ -436,16 +480,30 @@ impl Workspace {
         self.reload_clean_notes_later(cx);
     }
 
+    /// Alles neu aufbauen – nach Änderungen an Ordnern, Titeln oder dem Bestand.
     pub(crate) fn refresh_notes(&mut self, cx: &mut Context<Self>) {
+        self.refresh_notes_with(true, cx);
+    }
+
+    /// Nur Liste, Aufgaben und Tags – bei Suche und Speichern ohne Umbenennung bleiben
+    /// Ordner und Titelindex unverändert.
+    pub(crate) fn refresh_note_rows(&mut self, cx: &mut Context<Self>) {
+        self.refresh_notes_with(false, cx);
+    }
+
+    fn refresh_notes_with(&mut self, structure: bool, cx: &mut Context<Self>) {
         let Some(state) = self.notes.as_mut() else {
             return;
         };
-        state.folders = state.notes.folders().unwrap_or_default();
+        if structure {
+            state.folders = state.notes.folders().unwrap_or_default();
+        }
         if let Some(folder) = &state.folder_filter
             && !state.folders.iter().any(|f| f.id == *folder)
         {
             state.folder_filter = None;
         }
+        let tags = state.notes.tags_by_document().unwrap_or_default();
         let query = state.search.read(cx).value().trim().to_string();
         let rows = if !query.is_empty() && !state.show_trash {
             state
@@ -457,7 +515,7 @@ impl Workspace {
                             favorite: false,
                             crumbs: crumbs(hit.folder_id.as_deref()),
                             folder_id: hit.folder_id,
-                            tags: state.notes.tags_of(&hit.id).unwrap_or_default(),
+                            tags: tags.get(&hit.id).cloned().unwrap_or_default(),
                             id: hit.id,
                             title: hit.title,
                             preview: hit.snippet.replace(['\n', '\r'], " "),
@@ -476,23 +534,20 @@ impl Workspace {
                     .filter(|_| !state.show_trash)
                     .map(Some),
             };
-            state.notes.list(&filter).map(|documents| {
+            state.notes.list_summaries(&filter).map(|documents| {
                 documents
                     .iter()
                     .filter(|d| {
-                        query.is_empty()
-                            || d.display_title()
-                                .to_lowercase()
-                                .contains(&query.to_lowercase())
+                        query.is_empty() || d.title.to_lowercase().contains(&query.to_lowercase())
                     })
                     .map(|d| NoteRow {
                         id: d.id.clone(),
-                        title: d.display_title(),
-                        preview: preview_text(d),
+                        title: d.title.clone(),
+                        preview: preview_text(&d.title, &d.head),
                         time: relative_time(d.updated_at),
                         favorite: d.favorite,
                         folder_id: d.folder_id.clone(),
-                        tags: state.notes.tags_of(&d.id).unwrap_or_default(),
+                        tags: tags.get(&d.id).cloned().unwrap_or_default(),
                         crumbs: String::new(),
                     })
                     .collect()
@@ -504,16 +559,9 @@ impl Workspace {
         } else {
             Vec::new()
         };
-        *state.index.borrow_mut() = state
-            .notes
-            .list(&Filter::default())
-            .map(|documents| {
-                documents
-                    .iter()
-                    .map(|d| (d.id.clone(), d.display_title()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        if structure {
+            *state.index.borrow_mut() = state.notes.titles().unwrap_or_default();
+        }
         state.tags = state.notes.tag_tree().unwrap_or_default();
         if let Some(tag) = &state.tag_filter
             && !state.tags.iter().any(|t| t.path.eq_ignore_ascii_case(tag))
@@ -801,7 +849,11 @@ impl Workspace {
             }
         }
         self.apply_note_moves(&moves, cx);
-        self.refresh_notes(cx);
+        if moves.is_empty() {
+            self.refresh_note_rows(cx);
+        } else {
+            self.refresh_notes(cx);
+        }
         Ok(())
     }
 
@@ -2273,9 +2325,8 @@ fn folder_tree(folders: &[Folder]) -> Vec<(usize, &Folder)> {
 }
 
 /// Erste Inhaltszeile nach dem Titel als Vorschau.
-fn preview_text(document: &Document) -> String {
-    let title = document.display_title();
-    devmark_notes::strip_note_links(&document.content)
+fn preview_text(title: &str, content: &str) -> String {
+    devmark_notes::strip_note_links(content)
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && *l != "---")

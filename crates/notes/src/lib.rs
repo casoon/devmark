@@ -73,6 +73,18 @@ pub struct Document {
     pub deleted_at: Option<i64>,
 }
 
+/// Notiz ohne vollständigen Inhalt, für Listen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteSummary {
+    pub id: String,
+    pub folder_id: Option<String>,
+    pub title: String,
+    /// Die ersten 2000 Zeichen des Textes.
+    pub head: String,
+    pub favorite: bool,
+    pub updated_at: i64,
+}
+
 impl Document {
     pub fn display_title(&self) -> String {
         self.title.clone()
@@ -277,6 +289,9 @@ pub struct Notes {
 
 const DOCUMENT_COLUMNS: &str =
     "id, folder_id, title, content, favorite, created_at, updated_at, deleted_at";
+
+const SUMMARY_COLUMNS: &str =
+    "id, folder_id, title, substr(content, 1, 2000), favorite, updated_at";
 
 fn document_from_row(row: &Row) -> rusqlite::Result<Document> {
     Ok(Document {
@@ -519,102 +534,77 @@ impl Notes {
     /// Nimmt Änderungen von außen auf (andere Programme, Sync-Dienste). `true`, wenn sich
     /// etwas geändert hat.
     pub fn rescan(&mut self) -> Result<bool> {
-        let (mut files, mut dirs) = (Vec::new(), Vec::new());
-        walk(&self.root, &self.root, &mut files, &mut dirs)?;
-        let mut trashed = Vec::new();
-        match walk(
-            &self.root,
-            &self.root.join(TRASH_DIR),
-            &mut trashed,
-            &mut dirs,
-        ) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            other => other?,
-        }
-        self.unreadable.clear();
-        let known: HashMap<String, i64> = {
-            let mut stmt = self
-                .store
-                .conn()
-                .prepare("SELECT id, updated_at FROM documents")?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?
-        };
+        let known = self.known_state()?;
+        let scan = scan_vault(&self.root, &known)?;
+        self.apply_scan(scan)
+    }
+
+    /// Bekannte Notizen im Index (ID → Änderungszeit) als Grundlage für `scan_vault`.
+    pub fn known_state(&self) -> Result<HashMap<String, i64>> {
+        let mut stmt = self
+            .store
+            .conn()
+            .prepare("SELECT id, updated_at FROM documents")?;
+        Ok(stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Übernimmt einen Ordnerabgleich (`scan_vault`) in einer einzigen Transaktion. Notizen, die
+    /// sich seit `known_state` im Index geändert haben (z. B. durch Speichern), bleiben
+    /// unberührt – der nächste Abgleich holt sie nach.
+    pub fn apply_scan(&mut self, scan: VaultScan) -> Result<bool> {
+        let current = self.known_state()?;
+        let stale = |id: &String| current.get(id) != scan.known.get(id);
+        let device = self.store.device_id().to_string();
+        self.unreadable = scan.unreadable;
         let mut changed = false;
-        let mut seen = HashSet::new();
-        for (id, trash) in files
-            .into_iter()
-            .map(|id| (id, false))
-            .chain(trashed.into_iter().map(|id| (id, true)))
-        {
-            let path = self.path_of(&id);
-            let modified = mtime_ms(&path);
-            if known.get(&id) != Some(&modified) {
-                match std::fs::read_to_string(&path) {
-                    Ok(content) => {
-                        self.index(&id, &content, trash.then_some(modified))?;
-                        changed = true;
-                    }
-                    Err(_) => self.unreadable.push(id.clone()),
-                }
-            }
-            seen.insert(id);
-        }
-        for id in known.keys().filter(|id| !seen.contains(*id)) {
-            self.unindex(id)?;
+        let tx = self.store.transaction()?;
+        for entry in scan.changed.iter().filter(|e| !stale(&e.id)) {
+            index_on(
+                &tx,
+                &device,
+                &entry.id,
+                &entry.content,
+                entry.created,
+                entry.modified,
+                entry.trash.then_some(entry.modified),
+            )?;
             changed = true;
         }
+        for id in scan
+            .known
+            .keys()
+            .filter(|id| !scan.seen.contains(*id) && !stale(id))
+        {
+            unindex_on(&tx, id)?;
+            changed = true;
+        }
+        tx.commit()?;
         Ok(changed)
     }
 
     /// Indexeintrag aus dem Dateistand (Favorit und Papierkorb-Zeit bleiben erhalten).
     fn index(&mut self, id: &str, content: &str, deleted_at: Option<i64>) -> Result<()> {
         let path = self.path_of(id);
-        let folder = if deleted_at.is_some() {
-            None
-        } else {
-            parent_of(id)
-        };
-        ensure_folder(self.store.conn(), folder.as_deref(), self.store.device_id())?;
-        self.store.conn().execute(
-            "INSERT INTO documents(id, folder_id, title, content, created_at, updated_at, deleted_at, device_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(id) DO UPDATE SET folder_id = excluded.folder_id, title = excluded.title,
-               content = excluded.content, updated_at = excluded.updated_at,
-               deleted_at = CASE WHEN excluded.deleted_at IS NULL THEN NULL
-                                 ELSE coalesce(documents.deleted_at, excluded.deleted_at) END",
-            params![
-                id,
-                folder,
-                stem(id),
-                content,
-                created_ms(&path),
-                mtime_ms(&path),
-                deleted_at,
-                self.store.device_id()
-            ],
+        let device = self.store.device_id().to_string();
+        let tx = self.store.transaction()?;
+        index_on(
+            &tx,
+            &device,
+            id,
+            content,
+            created_ms(&path),
+            mtime_ms(&path),
+            deleted_at,
         )?;
-        let mut tags = extract_hashtags(content);
-        for tag in frontmatter_tags(content) {
-            if !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
-                tags.push(tag);
-            }
-        }
-        self.set_tags(id, &tags)
+        tx.commit()?;
+        Ok(())
     }
 
     fn unindex(&mut self, id: &str) -> Result<()> {
         let tx = self.store.transaction()?;
-        tx.execute("DELETE FROM revisions WHERE document_id = ?1", params![id])?;
-        tx.execute(
-            "DELETE FROM document_tags WHERE document_id = ?1",
-            params![id],
-        )?;
-        tx.execute(
-            "DELETE FROM attachments WHERE document_id = ?1",
-            params![id],
-        )?;
-        tx.execute("DELETE FROM documents WHERE id = ?1", params![id])?;
+        unindex_on(&tx, id)?;
         tx.commit()?;
         Ok(())
     }
@@ -656,7 +646,40 @@ impl Notes {
 
     /// Notizen nach Filter; Favoriten zuerst, dann zuletzt geändert.
     pub fn list(&self, filter: &Filter) -> Result<Vec<Document>> {
-        let mut sql = format!("SELECT {DOCUMENT_COLUMNS} FROM documents d WHERE ");
+        self.query_documents(DOCUMENT_COLUMNS, filter, document_from_row)
+    }
+
+    /// Wie `list`, aber ohne vollständigen Inhalt (nur der Anfang für Vorschauen).
+    pub fn list_summaries(&self, filter: &Filter) -> Result<Vec<NoteSummary>> {
+        self.query_documents(SUMMARY_COLUMNS, filter, |row| {
+            Ok(NoteSummary {
+                id: row.get(0)?,
+                folder_id: row.get(1)?,
+                title: row.get(2)?,
+                head: row.get(3)?,
+                favorite: row.get::<_, i64>(4)? != 0,
+                updated_at: row.get(5)?,
+            })
+        })
+    }
+
+    /// ID und Titel aller aktiven Notizen, in der Reihenfolge von `list`.
+    pub fn titles(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.store.conn().prepare(
+            "SELECT id, title FROM documents WHERE deleted_at IS NULL
+             ORDER BY favorite DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn query_documents<T>(
+        &self,
+        columns: &str,
+        filter: &Filter,
+        map: impl FnMut(&Row) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut sql = format!("SELECT {columns} FROM documents d WHERE ");
         sql.push_str(if filter.trash {
             "deleted_at IS NOT NULL"
         } else {
@@ -692,7 +715,7 @@ impl Notes {
         let mut stmt = self.store.conn().prepare(&sql)?;
         let rows = stmt.query_map(
             rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
-            document_from_row,
+            map,
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1128,28 +1151,18 @@ impl Notes {
 
     // ---- Tags ----
 
-    fn set_tags(&mut self, document_id: &str, names: &[String]) -> Result<()> {
-        let now = now_ms();
-        let device = self.store.device_id().to_string();
-        let tx = self.store.transaction()?;
-        tx.execute(
-            "DELETE FROM document_tags WHERE document_id = ?1",
-            params![document_id],
+    /// Tags aller Notizen in einer Abfrage (Dokument-ID → Tag-Namen, alphabetisch).
+    pub fn tags_by_document(&self) -> Result<HashMap<String, Vec<String>>> {
+        let mut stmt = self.store.conn().prepare(
+            "SELECT dt.document_id, t.name FROM document_tags dt JOIN tags t ON t.id = dt.tag_id
+             ORDER BY t.name COLLATE NOCASE",
         )?;
-        for name in names {
-            let id = tag_id(name);
-            tx.execute(
-                "INSERT INTO tags(id, name, created_at, updated_at, device_id) VALUES (?1, ?2, ?3, ?3, ?4)
-                 ON CONFLICT(id) DO NOTHING",
-                params![id, name, now, device],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO document_tags(document_id, tag_id, created_at, device_id) VALUES (?1, ?2, ?3, ?4)",
-                params![document_id, id, now, device],
-            )?;
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, name) = row?;
+            map.entry(id).or_default().push(name);
         }
-        tx.commit()?;
-        Ok(())
+        Ok(map)
     }
 
     pub fn tags_of(&self, document_id: &str) -> Result<Vec<String>> {
@@ -1323,6 +1336,142 @@ impl Notes {
 
 /// Ordnerpfad samt Elternordnern in der Tabelle `folders` (Fremdschlüssel von
 /// `documents.folder_id`); maßgeblich sind die Ordner auf der Platte.
+/// Eine Notiz aus Dateistand in den Index schreiben (Favorit und Papierkorb-Zeit bleiben erhalten).
+fn index_on(
+    conn: &rusqlite::Connection,
+    device: &str,
+    id: &str,
+    content: &str,
+    created: i64,
+    modified: i64,
+    deleted_at: Option<i64>,
+) -> Result<()> {
+    let folder = if deleted_at.is_some() {
+        None
+    } else {
+        parent_of(id)
+    };
+    ensure_folder(conn, folder.as_deref(), device)?;
+    conn.execute(
+        "INSERT INTO documents(id, folder_id, title, content, created_at, updated_at, deleted_at, device_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET folder_id = excluded.folder_id, title = excluded.title,
+           content = excluded.content, updated_at = excluded.updated_at,
+           deleted_at = CASE WHEN excluded.deleted_at IS NULL THEN NULL
+                             ELSE coalesce(documents.deleted_at, excluded.deleted_at) END",
+        params![id, folder, stem(id), content, created, modified, deleted_at, device],
+    )?;
+    let mut tags = extract_hashtags(content);
+    for tag in frontmatter_tags(content) {
+        if !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+            tags.push(tag);
+        }
+    }
+    set_tags_on(conn, device, id, &tags)
+}
+
+fn unindex_on(conn: &rusqlite::Connection, id: &str) -> Result<()> {
+    conn.execute("DELETE FROM revisions WHERE document_id = ?1", params![id])?;
+    conn.execute(
+        "DELETE FROM document_tags WHERE document_id = ?1",
+        params![id],
+    )?;
+    conn.execute(
+        "DELETE FROM attachments WHERE document_id = ?1",
+        params![id],
+    )?;
+    conn.execute("DELETE FROM documents WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+fn set_tags_on(
+    conn: &rusqlite::Connection,
+    device: &str,
+    document_id: &str,
+    names: &[String],
+) -> Result<()> {
+    let now = now_ms();
+    conn.execute(
+        "DELETE FROM document_tags WHERE document_id = ?1",
+        params![document_id],
+    )?;
+    for name in names {
+        let id = tag_id(name);
+        conn.execute(
+            "INSERT INTO tags(id, name, created_at, updated_at, device_id) VALUES (?1, ?2, ?3, ?3, ?4)
+             ON CONFLICT(id) DO NOTHING",
+            params![id, name, now, device],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO document_tags(document_id, tag_id, created_at, device_id) VALUES (?1, ?2, ?3, ?4)",
+            params![document_id, id, now, device],
+        )?;
+    }
+    Ok(())
+}
+
+/// Geänderte oder neue Datei eines Ordnerabgleichs, mit gelesenem Inhalt.
+pub struct ScannedNote {
+    id: String,
+    trash: bool,
+    created: i64,
+    modified: i64,
+    content: String,
+}
+
+/// Ergebnis von `scan_vault`: alles Dateisystem, keine Datenbank – darf in einem
+/// Hintergrund-Thread laufen und wird mit `Notes::apply_scan` übernommen.
+pub struct VaultScan {
+    known: HashMap<String, i64>,
+    seen: HashSet<String>,
+    changed: Vec<ScannedNote>,
+    unreadable: Vec<String>,
+}
+
+/// Läuft durch den Vault und liest nur Dateien, deren Änderungszeit von `known` abweicht.
+/// Ist der Ordner selbst nicht lesbar, ist das ein Fehler (der Index bleibt dann unberührt).
+pub fn scan_vault(root: &Path, known: &HashMap<String, i64>) -> std::io::Result<VaultScan> {
+    let (mut files, mut dirs) = (Vec::new(), Vec::new());
+    walk(root, root, &mut files, &mut dirs)?;
+    let mut trashed = Vec::new();
+    match walk(root, &root.join(TRASH_DIR), &mut trashed, &mut dirs) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        other => other?,
+    }
+    let mut unreadable = Vec::new();
+    let mut seen = HashSet::new();
+    let mut changed = Vec::new();
+    for (id, trash) in files
+        .into_iter()
+        .map(|id| (id, false))
+        .chain(trashed.into_iter().map(|id| (id, true)))
+    {
+        let path = id
+            .split('/')
+            .fold(root.to_path_buf(), |path, part| path.join(part));
+        let modified = mtime_ms(&path);
+        if known.get(&id) != Some(&modified) {
+            match std::fs::read_to_string(&path) {
+                Ok(content) => changed.push(ScannedNote {
+                    content,
+                    created: created_ms(&path),
+                    trash,
+                    modified,
+                    id: id.clone(),
+                }),
+                Err(_) => unreadable.push(id.clone()),
+            }
+        }
+        seen.insert(id);
+    }
+    Ok(VaultScan {
+        known: known.clone(),
+        seen,
+        changed,
+        unreadable,
+    })
+}
+
 fn ensure_folder(conn: &rusqlite::Connection, folder: Option<&str>, device: &str) -> Result<()> {
     let Some(folder) = folder else {
         return Ok(());
@@ -1537,6 +1686,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn background_scan_with_missing_root_keeps_index() {
+        let (mut n, dir) = vault();
+        let note = n.create("Wichtig", "Inhalt", None).unwrap();
+        let known = n.known_state().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(scan_vault(n.root(), &known).is_err());
+        assert_eq!(n.get(&note.id).unwrap().unwrap().content, "Inhalt");
+    }
+
+    #[test]
     fn case_only_rename_keeps_name() {
         let (mut n, dir) = vault();
         let note = n.create("todo", "# todo", None).unwrap();
@@ -1616,6 +1775,85 @@ pub(crate) mod tests {
         std::fs::remove_file(dir.join("Projekte/Plan.md")).unwrap();
         n.rescan().unwrap();
         assert!(n.list(&Filter::default()).unwrap().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn light_list_matches_full_list() {
+        let (mut n, dir) = vault();
+        n.create("Eins", "Text #a", None).unwrap();
+        n.create("Zwei", "Mehr #a #b", None).unwrap();
+        let full = n.list(&Filter::default()).unwrap();
+        let light = n.list_summaries(&Filter::default()).unwrap();
+        assert_eq!(
+            full.iter().map(|d| (&d.id, &d.title)).collect::<Vec<_>>(),
+            light.iter().map(|d| (&d.id, &d.title)).collect::<Vec<_>>()
+        );
+        assert_eq!(light[0].head, full[0].content);
+        assert_eq!(
+            n.titles().unwrap(),
+            full.iter()
+                .map(|d| (d.id.clone(), d.title.clone()))
+                .collect::<Vec<_>>()
+        );
+        let tags = n.tags_by_document().unwrap();
+        for d in &full {
+            assert_eq!(
+                tags.get(&d.id).cloned().unwrap_or_default(),
+                n.tags_of(&d.id).unwrap()
+            );
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn scan_applies_in_one_pass_and_skips_stale() {
+        let (mut n, dir) = vault();
+        std::fs::write(dir.join("y.md"), "y").unwrap();
+        n.rescan().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("y.md"), "alt").unwrap();
+        std::fs::create_dir_all(dir.join("A")).unwrap();
+        std::fs::write(dir.join("A/x.md"), "x #t").unwrap();
+        let scan = scan_vault(n.root(), &n.known_state().unwrap()).unwrap();
+        // Gleichzeitig gespeicherte Notiz wird nicht mit altem Stand überschrieben.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        n.save_content("y.md", "neu").unwrap();
+        assert!(n.apply_scan(scan).unwrap());
+        assert_eq!(n.get("A/x.md").unwrap().unwrap().content, "x #t");
+        // Das Speichern traf auf die von außen geänderte Datei (Konfliktkopie, Index neu
+        // eingelesen); der Scan überschreibt diesen Stand nicht mit seinem eigenen.
+        assert_eq!(n.get("y.md").unwrap().unwrap().content, "alt");
+        assert_eq!(n.get("y (Konflikt).md").unwrap().unwrap().content, "neu");
+        assert_eq!(n.tags_of("A/x.md").unwrap(), vec!["t"]);
+        assert!(!n.rescan().unwrap());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    #[ignore = "Last-Test mit 5000 Notizen"]
+    fn large_vault_lists_and_rescans() {
+        let (mut n, dir) = vault();
+        for i in 0..5000 {
+            let folder = dir.join(format!("F{}", i % 20));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join(format!("n{i}.md")),
+                format!("# N{i}\n{} #t{}", "text ".repeat(200), i % 50),
+            )
+            .unwrap();
+        }
+        let start = std::time::Instant::now();
+        assert!(n.rescan().unwrap());
+        eprintln!("first scan {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        assert!(!n.rescan().unwrap());
+        eprintln!("second scan {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        assert_eq!(n.list_summaries(&Filter::default()).unwrap().len(), 5000);
+        assert_eq!(n.titles().unwrap().len(), 5000);
+        assert!(!n.tags_by_document().unwrap().is_empty());
+        eprintln!("light list {:?}", start.elapsed());
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -18,6 +18,9 @@ All notable changes to DevMark are listed here. DevMark follows
 - **Interface:** navigation rows, note list rows and the document type choice can be reached with Tab, show a focus ring and react to Enter/Space and the arrow keys; title bar switches and tabs carry labels for screen readers.
 - **Interface:** hints and menus name the platform key (Cmd on macOS, Strg elsewhere); the menu entry reads “Notizordner zeigen“.
 - **Interface:** input fields have a stronger border in light and dark mode.
+- **Editor:** word count and outline update 200 ms after the last keystroke, and the preview takes the text only when its delay has passed, so typing in large files no longer copies the document per key (#23).
+- **Notes:** the note list, search and autosave no longer read the full text of every note; tags are fetched in one query and the title index is rebuilt only after renames and structural changes (#21).
+- **Notes:** the vault scan on window activation runs in the background and the index is updated in a single transaction, which also speeds up the first indexing of large folders (#22).
 - **Pages:** the project site uses the current shared theme (0.23.2).
 
 ### Fixed
