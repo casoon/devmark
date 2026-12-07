@@ -5,8 +5,15 @@ All notable changes to DevMark are listed here. DevMark follows
 
 ## [Unreleased]
 
+### Added
+
+- **Interface:** quick open (`Cmd/Ctrl-P`) also lists commands that so far existed only in the menu (“Notizordner wählen …“, “Backup jetzt erstellen“, “Auswahl als Notiz“ and others), so they work on Linux and Windows too.
+
 ### Changed
 
+- **Interface:** navigation rows, note list rows and the document type choice can be reached with Tab, show a focus ring and react to Enter/Space and the arrow keys; title bar switches and tabs carry labels for screen readers.
+- **Interface:** hints and menus name the platform key (Cmd on macOS, Strg elsewhere); the menu entry reads “Notizordner zeigen“.
+- **Interface:** input fields have a stronger border in light and dark mode.
 - **Pages:** the project site uses the current shared theme (0.23.2).
 
 
