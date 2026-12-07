@@ -806,15 +806,44 @@ impl Workspace {
             self.save_note(&note_id, window, cx);
             return;
         }
-        let pane = &mut self.panes[self.active_pane];
-        let Some(buffer) = pane.buffers.get_mut(pane.active) else {
+        let Some(buffer) = self.active_buffer() else {
+            return;
+        };
+        let path = buffer.path.clone();
+        if changed_on_disk(buffer.saved_at, file_modified_ms(&path)) {
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                &format!("„{}“ wurde auf der Platte geändert.", file_name(&path)),
+                Some("Beim Speichern gehen die Änderungen von außen verloren."),
+                &["Überschreiben", "Abbrechen"],
+                cx,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                if answer.await == Ok(0) {
+                    this.update_in(cx, |this, window, cx| this.save_file_at(&path, window, cx))
+                        .ok();
+                }
+            })
+            .detach();
+            return;
+        }
+        self.save_file_at(&path, window, cx);
+    }
+
+    fn save_file_at(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self
+            .panes
+            .iter_mut()
+            .flat_map(|pane| pane.buffers.iter_mut())
+            .find(|b| b.path == path && b.note_id.is_none())
+        else {
             return;
         };
         let content = buffer.editor.read(cx).value();
         match devmark_notes::write_atomic(&buffer.path, content.as_bytes()) {
             Ok(()) => {
                 buffer.dirty = false;
-                buffer.saved_at = Some(now_ms());
+                buffer.saved_at = file_modified_ms(&buffer.path).or_else(|| Some(now_ms()));
             }
             Err(err) => {
                 let message = format!(
@@ -887,7 +916,7 @@ impl Workspace {
             match devmark_notes::write_atomic(&buffer.path, content.as_bytes()) {
                 Ok(()) => {
                     buffer.dirty = false;
-                    buffer.saved_at = Some(now_ms());
+                    buffer.saved_at = file_modified_ms(&buffer.path).or_else(|| Some(now_ms()));
                 }
                 Err(err) => {
                     ok = false;
@@ -1397,7 +1426,7 @@ impl Workspace {
         let directory = self
             .root
             .clone()
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Documents")))
+            .or_else(|| notes_ui::home_dir().map(|home| home.join("Documents")))
             .unwrap_or_default();
         let name = suggested_name.replace(['/', '\\', ':'], "-");
         let receiver = cx.prompt_for_new_path(&directory, Some(&name));
@@ -1437,6 +1466,7 @@ impl Workspace {
                 {
                     if buffer.path == path {
                         buffer.dirty = false;
+                        buffer.saved_at = file_modified_ms(&path).or(buffer.saved_at);
                     }
                 }
                 cx.notify();
@@ -3086,6 +3116,11 @@ fn today() -> String {
     iso_date(now_ms())
 }
 
+/// Wurde die Datei seit dem Laden oder letzten Speichern von außen geändert?
+fn changed_on_disk(saved_at: Option<i64>, disk_mtime: Option<i64>) -> bool {
+    matches!((saved_at, disk_mtime), (Some(saved), Some(disk)) if saved != disk)
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3142,8 +3177,8 @@ fn window_title(root: Option<&Path>) -> String {
 
 /// `/Users/x/a.md` → `~/a.md`.
 fn tilde(path: &Path) -> String {
-    std::env::var_os("HOME")
-        .and_then(|home| path.strip_prefix(home).ok())
+    notes_ui::home_dir()
+        .and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf))
         .map(|rest| format!("~/{}", rest.display()))
         .unwrap_or_else(|| path.display().to_string())
 }
@@ -3482,7 +3517,13 @@ fn path_from_file_url(url: &str) -> Option<PathBuf> {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).ok().map(PathBuf::from)
+    let path = String::from_utf8(out).ok()?;
+    // Windows: `file:///C:/x` → `/C:/x` → `C:/x`.
+    let drive = path.as_bytes();
+    if drive.len() >= 3 && drive[0] == b'/' && drive[1].is_ascii_alphabetic() && drive[2] == b':' {
+        return Some(PathBuf::from(&path[1..]));
+    }
+    Some(PathBuf::from(path))
 }
 
 #[cfg(test)]
@@ -3494,6 +3535,18 @@ mod tests {
             Some(std::path::PathBuf::from("/Users/a/Notiz ä.md"))
         );
         assert_eq!(super::path_from_file_url("https://x"), None);
+        assert_eq!(
+            super::path_from_file_url("file:///C:/Users/a/Notiz%20A.md"),
+            Some(std::path::PathBuf::from("C:/Users/a/Notiz A.md"))
+        );
+    }
+
+    #[test]
+    fn changed_on_disk_compares_mtime() {
+        assert!(!super::changed_on_disk(Some(5), Some(5)));
+        assert!(super::changed_on_disk(Some(5), Some(6)));
+        assert!(!super::changed_on_disk(None, Some(6)));
+        assert!(!super::changed_on_disk(Some(5), None));
     }
 
     #[test]

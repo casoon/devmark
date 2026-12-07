@@ -50,3 +50,16 @@ jobs:
             libzstd-dev libasound2-dev libvulkan1
       - run: cargo clippy --workspace --all-targets --locked -- --deny warnings
       - run: cargo test --workspace --locked
+
+  windows:
+    name: Windows (clippy, test)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: clippy
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo clippy --workspace --all-targets --locked -- --deny warnings
+      - run: cargo test --workspace --locked

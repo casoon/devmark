@@ -86,6 +86,8 @@ pub struct NotesState {
     renaming: Option<(String, Entity<InputState>, Subscription)>,
     /// Zeitpunkt der letzten Autosave-Fehlermeldung, damit sie nicht bei jedem Tastendruck erscheint.
     last_save_error: Option<Instant>,
+    /// Nicht lesbare Notizen, die schon gemeldet wurden (Meldung nur einmal).
+    unreadable_shown: std::collections::HashSet<String>,
     _search_subscription: Subscription,
 }
 
@@ -107,6 +109,19 @@ fn save_search_order(data_dir: &Path, order: SearchOrder) {
     std::fs::write(data_dir.join("search-order"), value).ok();
 }
 
+/// Warnung ohne Fenster-Zugriff, wie [`notify_error`].
+fn notify_warning(cx: &mut App, message: String) {
+    cx.defer(move |cx| {
+        if let Some(handle) = cx.active_window() {
+            handle
+                .update(cx, |_, window, cx| {
+                    window.push_notification(Notification::warning(message), cx)
+                })
+                .ok();
+        }
+    });
+}
+
 /// Fehlermeldung ohne Fenster-Zugriff (z. B. aus Autosave); erscheint im aktiven Fenster.
 fn notify_error(cx: &mut App, message: String) {
     cx.defer(move |cx| {
@@ -125,14 +140,26 @@ fn crumbs(folder_id: Option<&str>) -> String {
     folder_id.map(|f| f.replace('/', " / ")).unwrap_or_default()
 }
 
+/// Heimatordner: `HOME`, sonst `USERPROFILE` (Windows).
+pub fn home_dir() -> Option<PathBuf> {
+    home_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
+}
+
+fn home_from(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    home.filter(|v| !v.is_empty())
+        .or(userprofile.filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
 /// Datenordner je Plattform (ohne zusätzliche Abhängigkeit).
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("DEVMARK_DATA_DIR") {
         return PathBuf::from(dir);
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let home = home_dir().unwrap_or_default();
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/DevMark")
     } else if cfg!(target_os = "windows") {
@@ -158,8 +185,7 @@ pub fn vault_dir() -> PathBuf {
         .map(|s| PathBuf::from(s.trim()))
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
+            home_dir()
                 .unwrap_or_default()
                 .join("Documents/DevMark Notizen")
         })
@@ -246,6 +272,7 @@ impl NotesState {
             folder_filter: None,
             renaming: None,
             last_save_error: None,
+            unreadable_shown: Default::default(),
             _search_subscription: subscription,
         })
     }
@@ -287,6 +314,36 @@ impl Workspace {
             );
         }
         self.refresh_notes(cx);
+        self.notify_unreadable(window, cx);
+    }
+
+    /// Einmalige Meldung für Notizen, die nicht gelesen werden konnten (kein UTF-8, gesperrt).
+    fn notify_unreadable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.notes.as_mut() else {
+            return;
+        };
+        let new: Vec<String> = state
+            .notes
+            .unreadable()
+            .iter()
+            .filter(|id| state.unreadable_shown.insert((*id).clone()))
+            .cloned()
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        let message = if let [id] = new.as_slice() {
+            format!(
+                "„{id}“ konnte nicht gelesen werden (kein UTF-8 oder gesperrt) und bleibt unangetastet."
+            )
+        } else {
+            format!(
+                "{} Notizen konnten nicht gelesen werden (kein UTF-8 oder gesperrt) und bleiben unangetastet: {}",
+                new.len(),
+                new.join(", ")
+            )
+        };
+        window.push_notification(Notification::warning(message), cx);
     }
 
     /// Notizordner mit dem Index abgleichen (Änderungen von außen) und offene, ungeänderte
@@ -306,6 +363,7 @@ impl Workspace {
                 cx,
             ),
         }
+        self.notify_unreadable(window, cx);
     }
 
     /// Offene Notizen ohne ungesicherte Eingaben auf den Stand der Datei bringen (z. B. nach
@@ -712,6 +770,21 @@ impl Workspace {
         state.save_tasks.remove(id);
         // Folgt der Dateiname der ersten Zeile, benennt das Speichern die Datei mit um.
         let moves = state.notes.save_content(id, &content)?;
+        let conflicts = state.notes.take_conflicts();
+        if !conflicts.is_empty() {
+            for (note, copy) in &conflicts {
+                let copy = copy.rsplit('/').next().unwrap_or(copy);
+                notify_warning(
+                    cx,
+                    format!(
+                        "„{note}“ wurde auf der Platte geändert. Der Text im Editor liegt als „{copy}“ daneben; die Notiz zeigt jetzt den Stand der Platte."
+                    ),
+                );
+            }
+            // Der Index hält jetzt den Stand der Platte; der Editor lädt ihn, damit der nächste
+            // Autosave ihn nicht überschreibt.
+            self.reload_clean_notes_later(cx);
+        }
         let id = moves.last().map_or(id, |(_, new)| new.as_str()).to_string();
         for buffer in self
             .panes
@@ -2260,5 +2333,21 @@ mod tests {
             .map(|(d, f)| (d, f.id.as_str()))
             .collect();
         assert_eq!(tree, [(0, "a"), (1, "a1"), (0, "b"), (0, "x")]);
+    }
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::home_from;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn home_prefers_home_then_userprofile() {
+        let os = |s: &str| Some(OsString::from(s));
+        assert_eq!(home_from(os("/h"), os("C:\\u")), Some(PathBuf::from("/h")));
+        assert_eq!(home_from(None, os("C:\\u")), Some(PathBuf::from("C:\\u")));
+        assert_eq!(home_from(os(""), os("C:\\u")), Some(PathBuf::from("C:\\u")));
+        assert_eq!(home_from(None, None), None);
     }
 }

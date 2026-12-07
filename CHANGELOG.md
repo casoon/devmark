@@ -8,9 +8,12 @@ All notable changes to DevMark are listed here. DevMark follows
 ### Added
 
 - **Interface:** quick open (`Cmd/Ctrl-P`) also lists commands that so far existed only in the menu (“Notizordner wählen …“, “Backup jetzt erstellen“, “Auswahl als Notiz“ and others), so they work on Linux and Windows too.
+- **Notes:** when a note changed on disk between opening and saving, a notification names the conflict copy `Name (Konflikt).md` and the editor reloads the on-disk version, so the next autosave cannot overwrite it (#16). Notes that cannot be read are reported once after start and rescan.
+- **Workspace:** saving a file that changed on disk since it was loaded asks “Überschreiben“ or “Abbrechen“ first (#16).
 
 ### Changed
 
+- **Contributors:** CI also runs clippy and the tests on Windows (#20).
 - **Notes:** deleting a note permanently from the trash asks for confirmation first and reports the result.
 - **Interface:** navigation rows, note list rows and the document type choice can be reached with Tab, show a focus ring and react to Enter/Space and the arrow keys; title bar switches and tabs carry labels for screen readers.
 - **Interface:** hints and menus name the platform key (Cmd on macOS, Strg elsewhere); the menu entry reads “Notizordner zeigen“.
@@ -19,6 +22,7 @@ All notable changes to DevMark are listed here. DevMark follows
 
 ### Fixed
 
+- **Windows:** the notes, data and export folders use `USERPROFILE` when `HOME` is not set instead of a relative path, and `file:///C:/x` URLs open as `C:/x` (#20).
 - **Notes:** a symlink in the notes folder that points back up no longer crashes the app on start (#13).
 - **Notes:** notes that are not valid UTF-8 or cannot be read are no longer indexed as empty and are never overwritten (#14).
 - **Notes:** an unreadable or missing notes folder no longer wipes the index, history and favourites on rescan (#19).
