@@ -28,7 +28,6 @@ All notable changes to DevMark are listed here. DevMark follows
 - **Notes:** failed saving, trashing, restoring, deleting, moving, favouriting and folder renaming show an error instead of a success message or nothing; quitting or switching the notes folder is stopped while a note cannot be saved.
 - **Notes:** Escape cancels renaming a folder instead of applying the half-typed name.
 
-
 ## [0.4.0] - 2026-11-13
 
 ### Added
