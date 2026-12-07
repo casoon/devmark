@@ -265,6 +265,12 @@ pub struct Filter {
 pub struct Notes {
     root: PathBuf,
     store: Store,
+    /// Notizen, die der letzte Abgleich nicht lesen konnte (kein UTF-8, gesperrt); sie bleiben
+    /// unangetastet und ohne Index.
+    unreadable: Vec<String>,
+    /// Gespeicherte Stände, die wegen einer Änderung auf der Platte als Konfliktkopie
+    /// (Notiz-ID, ID der Kopie) abgelegt wurden; siehe [`Notes::take_conflicts`].
+    conflicts: Vec<(String, String)>,
     /// Mindestabstand zwischen zwei automatischen Revisionen.
     pub revision_interval_ms: i64,
 }
@@ -350,11 +356,16 @@ fn created_ms(path: &Path) -> i64 {
 }
 
 /// Markdown-Dateien und Ordner unter `dir` (ohne versteckte), als IDs relativ zu `root`.
-fn walk(root: &Path, dir: &Path, files: &mut Vec<String>, dirs: &mut Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+/// Symbolische Links auf Ordner werden nicht verfolgt (Schleifen); ein nicht lesbarer Ordner
+/// ist ein Fehler, damit er nicht als leer gilt.
+fn walk(
+    root: &Path,
+    dir: &Path,
+    files: &mut Vec<String>,
+    dirs: &mut Vec<String>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') {
             continue;
@@ -368,11 +379,69 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<String>, dirs: &mut Vec<String>
             .map(|c| c.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
-        if path.is_dir() {
+        let is_dir = entry.file_type()?.is_dir();
+        if is_dir {
             dirs.push(id);
-            walk(root, &path, files, dirs);
+            walk(root, &path, files, dirs)?;
         } else if name.to_lowercase().ends_with(".md") {
             files.push(id);
+        }
+    }
+    Ok(())
+}
+
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Schreibt `content` atomar: temporäre Datei im selben Ordner, `sync_all`, dann `rename`.
+/// Ein Absturz oder volles Laufwerk lässt die alte Datei unverändert; ein symbolischer Link
+/// bleibt erhalten (es wird sein Ziel ersetzt).
+pub fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let target = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        std::fs::canonicalize(path)?
+    } else {
+        path.to_path_buf()
+    };
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let tmp = target.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        if let Ok(meta) = std::fs::metadata(&target) {
+            std::fs::set_permissions(&tmp, meta.permissions()).ok();
+        }
+        std::fs::rename(&tmp, &target)
+    })();
+    if result.is_err() {
+        std::fs::remove_file(&tmp).ok();
+    }
+    result
+}
+
+/// Dieselbe Datei (Inode bzw. kanonischer Pfad), auch bei abweichender Groß-/Kleinschreibung.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
         }
     }
 }
@@ -388,6 +457,8 @@ impl Notes {
         let mut notes = Self {
             root: root.to_path_buf(),
             store,
+            unreadable: Vec::new(),
+            conflicts: Vec::new(),
             revision_interval_ms: 10 * 60 * 1000,
         };
         notes.rescan()?;
@@ -400,6 +471,16 @@ impl Notes {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Notizen, die der letzte Abgleich nicht lesen konnte (nicht indexiert, nie überschrieben).
+    pub fn unreadable(&self) -> &[String] {
+        &self.unreadable
+    }
+
+    /// Konfliktkopien seit dem letzten Aufruf als (Notiz-ID, ID der Kopie `Name (Konflikt).md`).
+    pub fn take_conflicts(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.conflicts)
     }
 
     /// Datei einer Notiz.
@@ -421,7 +502,15 @@ impl Notes {
                     },
                 )
             })
-            .find(|id| Some(id.as_str()) == keep || !self.path_of(id).exists())
+            .find(|id| {
+                let path = self.path_of(id);
+                !path.exists()
+                    || keep.is_some_and(|keep| {
+                        keep == id
+                            || (keep.to_lowercase() == id.to_lowercase()
+                                && same_file(&self.path_of(keep), &path))
+                    })
+            })
             .expect("unendlich viele Namen")
     }
 
@@ -431,14 +520,18 @@ impl Notes {
     /// etwas geändert hat.
     pub fn rescan(&mut self) -> Result<bool> {
         let (mut files, mut dirs) = (Vec::new(), Vec::new());
-        walk(&self.root, &self.root, &mut files, &mut dirs);
+        walk(&self.root, &self.root, &mut files, &mut dirs)?;
         let mut trashed = Vec::new();
-        walk(
+        match walk(
             &self.root,
             &self.root.join(TRASH_DIR),
             &mut trashed,
             &mut dirs,
-        );
+        ) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+        self.unreadable.clear();
         let known: HashMap<String, i64> = {
             let mut stmt = self
                 .store
@@ -457,9 +550,13 @@ impl Notes {
             let path = self.path_of(&id);
             let modified = mtime_ms(&path);
             if known.get(&id) != Some(&modified) {
-                let content = std::fs::read_to_string(&path).unwrap_or_default();
-                self.index(&id, &content, trash.then_some(modified))?;
-                changed = true;
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => {
+                        self.index(&id, &content, trash.then_some(modified))?;
+                        changed = true;
+                    }
+                    Err(_) => self.unreadable.push(id.clone()),
+                }
             }
             seen.insert(id);
         }
@@ -527,7 +624,7 @@ impl Notes {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, content)?;
+        write_atomic(&path, content.as_bytes())?;
         self.index(id, content, None)
     }
 
@@ -610,6 +707,10 @@ impl Notes {
         if current.content == content {
             return Ok(Vec::new());
         }
+        if self.changed_on_disk(&current) {
+            self.save_conflict(&current, content)?;
+            return Ok(Vec::new());
+        }
         let last_revision: Option<i64> = self.store.conn().query_row(
             "SELECT max(created_at) FROM revisions WHERE document_id = ?1",
             params![id],
@@ -631,6 +732,30 @@ impl Notes {
         Ok(Vec::new())
     }
 
+    /// Hat sich die Datei seit dem Indexieren von außen geändert (mtime, dann Inhalt)?
+    fn changed_on_disk(&self, document: &Document) -> bool {
+        let path = self.path_of(&document.id);
+        mtime_ms(&path) != document.updated_at
+            && std::fs::read_to_string(&path).ok().as_deref() != Some(document.content.as_str())
+    }
+
+    /// Die Datei wurde von außen geändert: der Stand des Editors landet als
+    /// `Name (Konflikt).md` daneben, die Datei selbst wird nicht überschrieben, sondern neu
+    /// eingelesen.
+    fn save_conflict(&mut self, current: &Document, content: &str) -> Result<()> {
+        let copy = self.free_id(
+            parent_of(&current.id).as_deref(),
+            &format!("{} (Konflikt)", current.title),
+            None,
+        );
+        self.write(&copy, content)?;
+        if let Ok(disk) = std::fs::read_to_string(self.path_of(&current.id)) {
+            self.index(&current.id, &disk, None)?;
+        }
+        self.conflicts.push((current.id.clone(), copy));
+        Ok(())
+    }
+
     /// Datei umbenennen (Titel → Dateiname); Links in anderen Notizen ziehen nach.
     pub fn rename(&mut self, id: &str, title: &str) -> Result<Moves> {
         let dir = parent_of(id);
@@ -647,6 +772,9 @@ impl Notes {
         if old == new {
             return Ok(Vec::new());
         }
+        // Von außen geänderte Notizen zuerst einlesen, damit Links nicht aus altem Stand
+        // zurückgeschrieben werden.
+        self.rescan()?;
         let target = self.path_of(new);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
@@ -709,6 +837,9 @@ impl Notes {
                     map.get(id).map(|s| s.to_string())
                 });
             if let Some(content) = rewritten {
+                if self.changed_on_disk(&document) {
+                    continue;
+                }
                 self.write(&document.id, &content)?;
             }
         }
@@ -872,7 +1003,7 @@ impl Notes {
     /// Alle Ordner im Vault (ohne versteckte), alphabetisch nach Pfad.
     pub fn folders(&self) -> Result<Vec<Folder>> {
         let (mut files, mut dirs) = (Vec::new(), Vec::new());
-        walk(&self.root, &self.root, &mut files, &mut dirs);
+        walk(&self.root, &self.root, &mut files, &mut dirs)?;
         dirs.sort_by_key(|d| d.to_lowercase());
         Ok(dirs
             .into_iter()
@@ -1351,6 +1482,120 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_empty()
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_does_not_follow_symlink_loops() {
+        let (mut n, dir) = vault();
+        n.create("Eins", "Text", None).unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+        n.rescan().unwrap();
+        assert_eq!(n.list(&Filter::default()).unwrap().len(), 1);
+        assert!(n.folders().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn invalid_utf8_note_is_never_overwritten() {
+        let (mut n, dir) = vault();
+        let bytes = b"# Gr\xfc\xdfe".to_vec();
+        std::fs::write(dir.join("Latin.md"), &bytes).unwrap();
+        n.rescan().unwrap();
+        assert!(n.get("Latin.md").unwrap().is_none());
+        assert_eq!(n.unreadable(), ["Latin.md"]);
+        assert!(n.save_content("Latin.md", "x").unwrap().is_empty());
+        assert_eq!(std::fs::read(dir.join("Latin.md")).unwrap(), bytes);
+        // Wird eine indexierte Notiz unlesbar, bleiben Index und Datei erhalten.
+        n.create("Gut", "alt", None).unwrap();
+        std::fs::write(dir.join("Gut.md"), &bytes).unwrap();
+        set_mtime(&dir.join("Gut.md"), 1_000_000);
+        n.rescan().unwrap();
+        assert_eq!(n.get("Gut.md").unwrap().unwrap().content, "alt");
+        n.save_content("Gut.md", "neu").unwrap();
+        assert_eq!(std::fs::read(dir.join("Gut.md")).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn rescan_with_missing_root_keeps_index() {
+        let (mut n, dir) = vault();
+        let note = n.create("Wichtig", "Inhalt", None).unwrap();
+        n.set_favorite(&note.id, true).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(n.rescan().is_err());
+        let kept = n.get(&note.id).unwrap().unwrap();
+        assert!(kept.favorite);
+        assert_eq!(kept.content, "Inhalt");
+    }
+
+    #[test]
+    fn case_only_rename_keeps_name() {
+        let (mut n, dir) = vault();
+        let note = n.create("todo", "# todo", None).unwrap();
+        assert_eq!(note.id, "todo.md");
+        let moves = n.save_content(&note.id, "# Todo").unwrap();
+        assert_eq!(moves, [("todo.md".to_string(), "Todo.md".to_string())]);
+        assert!(n.get("Todo.md").unwrap().is_some());
+        assert!(dir.join("Todo.md").exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn external_change_between_open_and_save_makes_conflict_copy() {
+        let (mut n, dir) = vault();
+        let note = n.create("Plan", "alt", None).unwrap();
+        std::fs::write(dir.join("Plan.md"), "von Sync").unwrap();
+        set_mtime(&dir.join("Plan.md"), 1_000_000);
+        n.save_content(&note.id, "mein Stand").unwrap();
+        assert_eq!(read(&dir, "Plan.md"), "von Sync");
+        assert_eq!(read(&dir, "Plan (Konflikt).md"), "mein Stand");
+        assert_eq!(n.get("Plan.md").unwrap().unwrap().content, "von Sync");
+        assert_eq!(
+            n.take_conflicts(),
+            [("Plan.md".to_string(), "Plan (Konflikt).md".to_string())]
+        );
+        // Ohne fremde Änderung wird normal geschrieben.
+        n.save_content("Plan.md", "danach").unwrap();
+        assert_eq!(read(&dir, "Plan.md"), "danach");
+        assert!(n.take_conflicts().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn move_keeps_externally_changed_note() {
+        let (mut n, dir) = vault();
+        let target = n.create("Ziel", "x", None).unwrap();
+        let source = n
+            .create(
+                "Quelle",
+                &format!("Siehe {}", link_markup("Ziel", "Quelle.md", &target.id)),
+                None,
+            )
+            .unwrap();
+        std::fs::write(dir.join(&source.id), "Extern geändert [Ziel](Ziel.md)").unwrap();
+        set_mtime(&dir.join(&source.id), 1_000_000);
+        n.rename(&target.id, "Neu").unwrap();
+        assert_eq!(read(&dir, &source.id), "Extern geändert [Neu](Neu.md)");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn write_atomic_replaces_without_leftovers() {
+        let dir = std::env::temp_dir().join(format!("devmark-atomic-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.md");
+        write_atomic(&path, b"eins").unwrap();
+        write_atomic(&path, b"zwei").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "zwei");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).ok();
     }
 

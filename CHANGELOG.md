@@ -9,6 +9,13 @@ All notable changes to DevMark are listed here. DevMark follows
 
 - **Pages:** the project site uses the current shared theme (0.23.2).
 
+### Fixed
+
+- **Notes:** a symlink in the notes folder that points back up no longer crashes the app on start (#13).
+- **Notes:** notes that are not valid UTF-8 or cannot be read are no longer indexed as empty and are never overwritten (#14).
+- **Notes:** an unreadable or missing notes folder no longer wipes the index, history and favourites on rescan (#19).
+- **Notes:** changing only the case of a title (`# todo` to `# Todo`) renames the file instead of creating `Todo 2.md` (#31).
+- **Notes:** notes and workspace files are written atomically; if a note changed on disk since it was opened, the editor's text is saved as `Name (Konflikt).md` instead of overwriting it, and moving a note no longer rewrites links from a stale copy (#16).
 
 ## [0.4.0] - 2026-11-13
 

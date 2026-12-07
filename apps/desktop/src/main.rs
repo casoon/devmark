@@ -809,7 +809,7 @@ impl Workspace {
             return;
         };
         let content = buffer.editor.read(cx).value();
-        match std::fs::write(&buffer.path, content.as_bytes()) {
+        match devmark_notes::write_atomic(&buffer.path, content.as_bytes()) {
             Ok(()) => {
                 buffer.dirty = false;
                 buffer.saved_at = Some(now_ms());
@@ -880,7 +880,7 @@ impl Workspace {
                 continue;
             }
             let content = buffer.editor.read(cx).value();
-            match std::fs::write(&buffer.path, content.as_bytes()) {
+            match devmark_notes::write_atomic(&buffer.path, content.as_bytes()) {
                 Ok(()) => {
                     buffer.dirty = false;
                     buffer.saved_at = Some(now_ms());
