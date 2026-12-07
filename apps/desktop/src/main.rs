@@ -826,7 +826,9 @@ impl Workspace {
     }
 
     fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_all_notes(cx);
+        if !self.save_all_notes(cx) {
+            return;
+        }
         let dirty: Vec<String> = self
             .panes
             .iter()
@@ -911,11 +913,63 @@ impl Workspace {
             .active_buffer()
             .filter(|b| b.dirty)
             .and_then(|b| b.note_id.clone())
+            && !self.save_note(&note_id, window, cx)
         {
-            self.save_note(&note_id, window, cx);
+            return;
         }
-        let pane = &mut self.panes[self.active_pane];
+        let pane_ix = self.active_pane;
+        let pane = &mut self.panes[pane_ix];
         if pane.buffers.is_empty() {
+            return;
+        }
+        let buffer = &pane.buffers[pane.active];
+        if buffer.dirty && buffer.note_id.is_none() {
+            let path = buffer.path.clone();
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                &format!("„{}“ hat ungesicherte Änderungen.", file_name(&path)),
+                Some("Sollen die Änderungen vor dem Schließen gesichert werden?"),
+                &["Sichern", "Nicht sichern", "Abbrechen"],
+                cx,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(choice) = answer.await else {
+                    return;
+                };
+                this.update_in(cx, |this, window, cx| {
+                    let Some(ix) = this.panes[pane_ix]
+                        .buffers
+                        .iter()
+                        .position(|b| b.path == path)
+                    else {
+                        return;
+                    };
+                    match choice {
+                        0 => {
+                            let buffer = &mut this.panes[pane_ix].buffers[ix];
+                            let content = buffer.editor.read(cx).value();
+                            if let Err(err) = std::fs::write(&buffer.path, content.as_bytes()) {
+                                window.push_notification(
+                                    Notification::error(format!(
+                                        "„{}“ konnte nicht gespeichert werden: {err}",
+                                        file_name(&buffer.path)
+                                    )),
+                                    cx,
+                                );
+                                return;
+                            }
+                        }
+                        1 => {}
+                        _ => return,
+                    }
+                    let pane = &mut this.panes[pane_ix];
+                    pane.buffers.remove(ix);
+                    pane.active = pane.active.min(pane.buffers.len().saturating_sub(1));
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
             return;
         }
         pane.buffers.remove(pane.active);
@@ -2536,6 +2590,8 @@ impl Workspace {
                         .xsmall()
                         .mr_1()
                         .icon(AssetIcon::X)
+                        .min_h(px(24.))
+                        .min_w(px(24.))
                         .tooltip_with_action("Tab schließen", &CloseTab, None)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();

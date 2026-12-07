@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use devmark_notes::{
     Document, Filter, Folder, Moves, Notes, OpenTask, Revision, SearchOrder, TagNode,
@@ -84,6 +84,8 @@ pub struct NotesState {
     pub folder_filter: Option<String>,
     /// Ordner, der gerade umbenannt wird, mit Eingabefeld.
     renaming: Option<(String, Entity<InputState>, Subscription)>,
+    /// Zeitpunkt der letzten Autosave-Fehlermeldung, damit sie nicht bei jedem Tastendruck erscheint.
+    last_save_error: Option<Instant>,
     _search_subscription: Subscription,
 }
 
@@ -103,6 +105,19 @@ fn save_search_order(data_dir: &Path, order: SearchOrder) {
     };
     std::fs::create_dir_all(data_dir).ok();
     std::fs::write(data_dir.join("search-order"), value).ok();
+}
+
+/// Fehlermeldung ohne Fenster-Zugriff (z. B. aus Autosave); erscheint im aktiven Fenster.
+fn notify_error(cx: &mut App, message: String) {
+    cx.defer(move |cx| {
+        if let Some(handle) = cx.active_window() {
+            handle
+                .update(cx, |_, window, cx| {
+                    window.push_notification(Notification::error(message), cx)
+                })
+                .ok();
+        }
+    });
 }
 
 /// „Projekte/Kunde X“ → „Projekte / Kunde X“; oberste Ebene → leer.
@@ -230,6 +245,7 @@ impl NotesState {
             folders: Vec::new(),
             folder_filter: None,
             renaming: None,
+            last_save_error: None,
             _search_subscription: subscription,
         })
     }
@@ -624,14 +640,29 @@ impl Workspace {
         let task_id = id.clone();
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(AUTOSAVE_DELAY).await;
-            this.update(cx, |this, cx| this.save_note_now(&task_id, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                if let Err(err) = this.save_note_now(&task_id, cx) {
+                    let throttled = this.notes.as_mut().is_some_and(|state| {
+                        let recent = state
+                            .last_save_error
+                            .is_some_and(|at| at.elapsed() < Duration::from_secs(30));
+                        if !recent {
+                            state.last_save_error = Some(Instant::now());
+                        }
+                        recent
+                    });
+                    if !throttled {
+                        notify_error(cx, format!("Notiz konnte nicht gespeichert werden: {err}"));
+                    }
+                }
+            })
+            .ok();
         });
         state.save_tasks.insert(id, task);
     }
 
-    /// Alle offenen, geänderten Notizen sofort sichern (Beenden).
-    pub(crate) fn save_all_notes(&mut self, cx: &mut Context<Self>) {
+    /// Alle offenen, geänderten Notizen sofort sichern (Beenden); `false`, wenn eine fehlschlug.
+    pub(crate) fn save_all_notes(&mut self, cx: &mut Context<Self>) -> bool {
         let ids: Vec<String> = self
             .panes
             .iter()
@@ -639,20 +670,30 @@ impl Workspace {
             .filter(|b| b.dirty)
             .filter_map(|b| b.note_id.clone())
             .collect();
+        let mut ok = true;
         for id in ids {
             if let Err(err) = self.save_note_now(&id, cx) {
-                eprintln!("Notiz {id} konnte nicht gespeichert werden: {err}");
+                ok = false;
+                notify_error(cx, format!("Notiz konnte nicht gespeichert werden: {err}"));
             }
         }
+        ok
     }
 
-    pub(crate) fn save_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn save_note(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if let Err(err) = self.save_note_now(id, cx) {
             window.push_notification(
                 Notification::error(format!("Notiz konnte nicht gespeichert werden: {err}")),
                 cx,
             );
+            return false;
         }
+        true
     }
 
     fn save_note_now(&mut self, id: &str, cx: &mut Context<Self>) -> devmark_notes::Result<()> {
@@ -691,7 +732,7 @@ impl Workspace {
         Ok(())
     }
 
-    fn toggle_favorite(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn toggle_favorite(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.notes.as_mut() else {
             return;
         };
@@ -702,14 +743,30 @@ impl Workspace {
             .flatten()
             .is_some_and(|d| d.favorite);
         if let Err(err) = state.notes.set_favorite(id, !favorite) {
-            eprintln!("Favorit konnte nicht gesetzt werden: {err}");
+            window.push_notification(
+                Notification::error(format!("Favorit konnte nicht gesetzt werden: {err}")),
+                cx,
+            );
         }
         self.refresh_notes(cx);
     }
 
     fn trash_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         // Offenen Tab erst sichern und schließen.
-        self.save_note(id, window, cx);
+        if !self.save_note(id, window, cx) {
+            return;
+        }
+        if let Some(state) = self.notes.as_mut()
+            && let Err(err) = state.notes.trash(id)
+        {
+            window.push_notification(
+                Notification::error(format!(
+                    "Notiz konnte nicht in den Papierkorb gelegt werden: {err}"
+                )),
+                cx,
+            );
+            return;
+        }
         for pane in &mut self.panes {
             if let Some(ix) = pane
                 .buffers
@@ -720,9 +777,6 @@ impl Workspace {
                 pane.active = pane.active.min(pane.buffers.len().saturating_sub(1));
             }
         }
-        if let Some(state) = self.notes.as_mut() {
-            state.notes.trash(id).ok();
-        }
         window.push_notification(
             Notification::info("In den Papierkorb gelegt (30 Tage wiederherstellbar)."),
             cx,
@@ -730,18 +784,54 @@ impl Workspace {
         self.refresh_notes(cx);
     }
 
-    fn restore_note(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn restore_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(state) = self.notes.as_mut() {
-            state.notes.restore(id).ok();
+            match state.notes.restore(id) {
+                Ok(_) => {
+                    window.push_notification(Notification::info("Notiz wiederhergestellt."), cx)
+                }
+                Err(err) => window.push_notification(
+                    Notification::error(format!(
+                        "Notiz konnte nicht wiederhergestellt werden: {err}"
+                    )),
+                    cx,
+                ),
+            }
         }
         self.refresh_notes(cx);
     }
 
-    fn purge_note(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(state) = self.notes.as_mut() {
-            state.notes.purge(id).ok();
-        }
-        self.refresh_notes(cx);
+    fn purge_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Endgültig löschen?",
+            Some("Die Notiz und ihre Versionen sind danach nicht wiederherstellbar."),
+            &["Endgültig löschen", "Abbrechen"],
+            cx,
+        );
+        let id = id.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            if !matches!(answer.await, Ok(0)) {
+                return;
+            }
+            this.update_in(cx, |this, window, cx| {
+                if let Some(state) = this.notes.as_mut() {
+                    match state.notes.purge(&id) {
+                        Ok(_) => window
+                            .push_notification(Notification::info("Notiz endgültig gelöscht."), cx),
+                        Err(err) => window.push_notification(
+                            Notification::error(format!(
+                                "Notiz konnte nicht endgültig gelöscht werden: {err}"
+                            )),
+                            cx,
+                        ),
+                    }
+                }
+                this.refresh_notes(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_trash(
@@ -855,7 +945,9 @@ impl Workspace {
                 return;
             };
             this.update_in(cx, |this, window, cx| {
-                this.save_all_notes(cx);
+                if !this.save_all_notes(cx) {
+                    return;
+                }
                 for pane in &mut this.panes {
                     pane.buffers.retain(|b| b.note_id.is_none());
                     pane.active = pane.active.min(pane.buffers.len().saturating_sub(1));
@@ -1093,9 +1185,9 @@ impl Workspace {
         let subscription = cx.subscribe_in(
             &input,
             window,
-            |this: &mut Workspace, _, event: &InputEvent, _, cx| {
+            |this: &mut Workspace, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    this.finish_rename_folder(cx);
+                    this.finish_rename_folder(window, cx);
                 }
             },
         );
@@ -1105,7 +1197,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn finish_rename_folder(&mut self, cx: &mut Context<Self>) {
+    fn finish_rename_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.notes.as_mut() else {
             return;
         };
@@ -1117,7 +1209,10 @@ impl Workspace {
             self.refresh_notes(cx);
             return;
         }
-        self.save_all_notes(cx);
+        if !self.save_all_notes(cx) {
+            self.refresh_notes(cx);
+            return;
+        }
         let Some(state) = self.notes.as_mut() else {
             return;
         };
@@ -1128,7 +1223,10 @@ impl Workspace {
                 }
                 self.apply_note_moves(&moves, cx);
             }
-            Err(err) => eprintln!("Ordner konnte nicht umbenannt werden: {err}"),
+            Err(err) => window.push_notification(
+                Notification::error(format!("Ordner konnte nicht umbenannt werden: {err}")),
+                cx,
+            ),
         }
         self.refresh_notes(cx);
     }
@@ -1163,7 +1261,13 @@ impl Workspace {
         self.refresh_notes(cx);
     }
 
-    fn move_note(&mut self, id: &str, folder: Option<&str>, cx: &mut Context<Self>) {
+    fn move_note(
+        &mut self,
+        id: &str,
+        folder: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.save_all_notes(cx);
         let moves = match self
             .notes
@@ -1172,7 +1276,10 @@ impl Workspace {
         {
             Some(Ok(moves)) => moves,
             Some(Err(err)) => {
-                eprintln!("Notiz konnte nicht verschoben werden: {err}");
+                window.push_notification(
+                    Notification::error(format!("Notiz konnte nicht verschoben werden: {err}")),
+                    cx,
+                );
                 Vec::new()
             }
             None => Vec::new(),
@@ -1510,10 +1617,11 @@ impl Workspace {
                         Button::new(("restore", ix))
                             .ghost()
                             .small()
+                            .min_h(px(24.))
                             .label("Wiederherstellen")
                             .on_click(cx.listener({
                                 let id = id.clone();
-                                move |this, _, _, cx| this.restore_note(&id, cx)
+                                move |this, _, window, cx| this.restore_note(&id, window, cx)
                             })),
                     )
                     .child(
@@ -1524,7 +1632,7 @@ impl Workspace {
                             .tooltip("Endgültig löschen")
                             .on_click(cx.listener({
                                 let id = id.clone();
-                                move |this, _, _, cx| this.purge_note(&id, cx)
+                                move |this, _, window, cx| this.purge_note(&id, window, cx)
                             })),
                     )
             } else {
@@ -1547,12 +1655,13 @@ impl Workspace {
                                         menu = menu.item(
                                             PopupMenuItem::new(label.clone())
                                                 .checked(folder == current)
-                                                .on_click(move |_, _, cx| {
+                                                .on_click(move |_, window, cx| {
                                                     workspace
                                                         .update(cx, |this, cx| {
                                                             this.move_note(
                                                                 &id,
                                                                 folder.as_deref(),
+                                                                window,
                                                                 cx,
                                                             )
                                                         })
@@ -1580,7 +1689,7 @@ impl Workspace {
                             })
                             .on_click(cx.listener({
                                 let id = id.clone();
-                                move |this, _, _, cx| this.toggle_favorite(&id, cx)
+                                move |this, _, window, cx| this.toggle_favorite(&id, window, cx)
                             })),
                     )
                     .child(
@@ -1863,7 +1972,20 @@ impl Workspace {
                 cx,
             ));
             item = match renaming {
-                Some((_, input, _)) => item.child(div().flex_1().child(Input::new(input).xsmall())),
+                Some((_, input, _)) => item.child(
+                    div()
+                        .flex_1()
+                        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            if event.keystroke.key == "escape" {
+                                if let Some(state) = this.notes.as_mut() {
+                                    state.renaming = None;
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .child(Input::new(input).xsmall()),
+                ),
                 None => item
                     .child(
                         div()

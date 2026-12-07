@@ -7,7 +7,14 @@ All notable changes to DevMark are listed here. DevMark follows
 
 ### Changed
 
+- **Notes:** deleting a note permanently from the trash asks for confirmation first and reports the result.
 - **Pages:** the project site uses the current shared theme (0.23.2).
+
+### Fixed
+
+- **Workspace:** closing a modified file tab asks to save, discard or cancel instead of dropping the changes silently; the tab close button and “Wiederherstellen“ are at least 24 px high.
+- **Notes:** failed saving, trashing, restoring, deleting, moving, favouriting and folder renaming show an error instead of a success message or nothing; quitting or switching the notes folder is stopped while a note cannot be saved.
+- **Notes:** Escape cancels renaming a folder instead of applying the half-typed name.
 
 
 ## [0.4.0] - 2026-11-13
