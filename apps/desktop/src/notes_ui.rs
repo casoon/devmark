@@ -1227,7 +1227,8 @@ impl Workspace {
                             )
                             .child(
                                 Button::new(("restore-revision", ix))
-                                    .xsmall()
+                                    .small()
+                                    .min_h(px(24.))
                                     .outline()
                                     .label("Wiederherstellen")
                                     .on_click(cx.listener(move |this, _, window, cx| {
