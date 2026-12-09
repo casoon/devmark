@@ -3,6 +3,7 @@
 .idea/
 *.iml
 .vscode/
+.serena/
 
 # Lokales Task-Tracking
 /plan/
