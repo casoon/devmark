@@ -1,0 +1,242 @@
+---
+// German start page. Docs and changelog stay English; this page links to them.
+import config from 'virtual:casoon-pages/config';
+import {
+  AnchorGrid,
+  Badge,
+  Badges,
+  CallToAction,
+  CodeBlock,
+  Facts,
+  Faq,
+  Features,
+  Flow,
+  Hero,
+  Install,
+  Keymap,
+  Quickstart,
+  Spotlight,
+} from '@casoon/pages-theme/components';
+import Base from '@casoon/pages-theme/layouts/Base.astro';
+import { url } from '@casoon/pages-theme/url';
+import Screenshot from '../../components/Screenshot.astro';
+import { diagram } from '../../diagrams';
+import { build, figures, install, screenshots } from '../../start-page';
+
+const alternates = [
+  { lang: 'en' as const, href: url() },
+  { lang: 'de' as const, href: url('de/') },
+];
+---
+
+<Base lang="de" alternates={alternates}>
+  <Hero
+    lang="de"
+    layout="editorial"
+    title="Desktop-Editor für Code, Notizen und Dokumente in Markdown oder Typst."
+    lead="DevMark ist ein Desktop-Editor für alle, die zwischen Projektdateien, Notizen und längeren Texten wechseln. Markdown und Typst mit Druckvorschau neben dem Text und PDF-Export, Notizen als normale Markdown-Dateien – lokal, ohne Konto und ohne Server."
+  >
+    <Install commands={install} label="Installation" />
+    <Badges>
+      <Badge>Apache-2.0 OR MIT</Badge>
+      <Badge>v{config.version}</Badge>
+      <Badge>macOS · Windows · Linux</Badge>
+      <Badge>Rust</Badge>
+    </Badges>
+    <Screenshot
+      slot="output"
+      image={screenshots.writing}
+      alt="DevMark im Fokus-Modus: links der Markdown-Quelltext eines Artikels mit Frontmatter samt Akzentfarbe, Überschriften, einem Hinweis-Kasten und einer Aufzählung, darüber Speicherstand, Wortzahl und Lesezeit; rechts die Druckvorschau mit dem Bau-Status notes-as-files.md zu notes-as-files.pdf, gesetzt in 273 ms, und der Artikel auf einer A4-Seite mit nummerierten Überschriften in der Akzentfarbe, einem hervorgehobenen Hinweis, einer Tabelle und einem Codeblock."
+    />
+  </Hero>
+
+  <AnchorGrid
+    items={[
+      {
+        label: 'Editor',
+        title: 'Ein Ordner, ein Workspace',
+        body: 'Dateibaum, Syntaxhervorhebung mit Tree-sitter, Tabs und geteilte Ansicht für den Projektordner.',
+        href: url('docs/getting-started/first-steps/'),
+        tone: 'accent',
+      },
+      {
+        label: 'Schreiben',
+        title: 'Markdown und Typst',
+        body: 'Formatleiste, Einfügeliste auf „/“, Vorlagen vom Artikel bis zum Geschäftsbrief.',
+        href: url('docs/guides/writing/'),
+        tone: 'accent',
+      },
+      {
+        label: 'Druck',
+        title: 'Vorschau und PDF',
+        body: 'Gesetzte Seiten neben dem Text, PDF-Export über Typst – offline.',
+        href: '#druck',
+        tone: 'brand',
+      },
+      {
+        label: 'Notizen',
+        title: 'Notizen sind Dateien',
+        body: 'Markdown in einem eigenen Ordner, mit Suche, Tags, Links und Verlauf.',
+        href: '#notizen',
+        tone: 'brand',
+      },
+    ]}
+  />
+
+  <Features
+    items={[
+      {
+        title: 'Drei Arbeitsweisen in einem Programm',
+        body: 'Projektdateien bearbeiten, an einem Bericht schreiben, etwas notieren – ohne Wechsel zwischen Editor, Textverarbeitung und Notiz-App.',
+      },
+      {
+        title: 'Schreiben mit echtem Satz',
+        body: 'Markdown und Typst werden mit Typst gesetzt. Die Druckvorschau steht neben dem Text, das PDF ist ein Tastenkürzel entfernt.',
+      },
+      {
+        title: 'Keine Daten in fremdem Format',
+        body: 'Notizen sind Markdown-Dateien, Links sind relative Links. Jedes andere Programm kann sie lesen, GitHub eingeschlossen.',
+      },
+      {
+        title: 'Lokal und offline',
+        body: 'Kein Konto, kein Server. Auch Typst-Pakete kommen nur aus dem lokalen Cache.',
+      },
+    ]}
+  />
+
+  <Flow
+    eyebrow="Vom Entwurf zur Veröffentlichung"
+    title="Eine Datei, vom Anfang bis zum Ende."
+    lead="Ein Dokument bleibt eine Markdown- oder Typst-Datei. **Vorschau, PDF und Webseiten entstehen daraus – nichts muss in ein anderes Programm kopiert werden.**"
+    stages={[
+      { label: 'Schreiben', artifact: 'bericht.md', title: 'In Markdown schreiben', body: 'Das Frontmatter legt Titel, Sprache, Nummerierung und Akzentfarbe fest.' },
+      { label: 'Vorschau', artifact: 'Cmd/Strg-Shift-V', title: 'Die Seiten sehen', body: 'Typst setzt die Seiten beim Tippen neben dem Text; Warnungen springen zu ihrer Zeile.' },
+      { label: 'Druck', artifact: 'bericht.pdf', title: 'Das PDF exportieren', body: 'Derselbe Satz, in den Workspace geschrieben – offline.' },
+      { label: 'Web', artifact: 'index.html', title: 'Webseiten exportieren', body: 'Ein Dokument oder der ganze Ordner als statisches HTML mit Navigation, hellem und dunklem Modus, ohne JavaScript.' },
+    ]}
+  />
+
+  <div id="druck">
+    <Spotlight
+      eyebrow="Vom Text zum PDF"
+      title="Schreiben, ansehen, setzen."
+      lead="**Gedruckt wird, was geschrieben steht.** Markdown wird nach Typst umgewandelt, und Typst setzt die Seiten – für die Vorschau beim Tippen und für das PDF."
+      points={[
+        '**Das Frontmatter steuert das Layout:** Titel, Autor, Sprache, Inhaltsverzeichnis, Nummerierung, Papierformat.',
+        '**Mehr als CommonMark:** Tabellen, Fußnoten, Aufgabenlisten, Hinweis-Kästen, LaTeX-Formeln und MDX.',
+        '**Auf der Kommandozeile:** `devmark-typst` wandelt dieselben Dateien in Skripten und Builds um.',
+      ]}
+      links={[
+        { label: 'Druckvorschau und PDF (englisch)', href: url('docs/guides/print-and-pdf/') },
+        { label: 'devmark-typst (englisch)', href: url('docs/reference/devmark-typst/') },
+      ]}
+    >
+      <div class="diagram" set:html={diagram('print-de')} />
+    </Spotlight>
+  </div>
+
+  <div id="notizen">
+    <Spotlight
+      reverse
+      eyebrow="Notizen"
+      title="Jetzt notieren, später frei wechseln."
+      lead="**Eine Notiz ist eine Markdown-Datei im Notizordner.** Ordner sind echte Unterordner, die erste Zeile wird zum Dateinamen, und gespeichert wird von selbst."
+      points={[
+        '**Finden:** Volltextsuche, `#tags` im Text oder im Frontmatter, Favoriten.',
+        '**Verknüpfen:** `[[` fügt einen relativen Markdown-Link ein; Umbenennen und Verschieben passen ihn an, Rückverweise stehen unter der Notiz.',
+        '**Navigieren:** Schnellöffner (`Cmd/Strg-P`) für Notizen und Dateien, die Notiz des Tages in `Journal/`, verschachtelte Tags als Baum und eine Ansicht der offenen Aufgaben aus allen Notizen.',
+        '**Von außen erfassen:** `devmark --note "…"` hängt einen datierten Eintrag an `Inbox.md` an, ohne ein Fenster zu öffnen.',
+        '**Synchronisieren:** den Notizordner in iCloud Drive, Nextcloud, Dropbox oder Syncthing legen – oder als Git-Repository führen.',
+      ]}
+      links={[
+        { label: 'Notizen (englisch)', href: url('docs/guides/notes/') },
+        { label: 'Notizen synchronisieren (englisch)', href: url('docs/guides/sync/') },
+      ]}
+    >
+      <Screenshot
+        image={screenshots.notes}
+        alt="DevMark mit Notizen: Navigation mit den Notizordnern Decisions und Meetings und einer Liste von Tags, die Notizliste mit Titel, Uhrzeit und Vorschau, und die geöffnete Besprechungsnotiz „Sync options, 10 Nov“ mit Tags, Wortzahl und Lesezeit, Überschriften, einer Aufzählung und einer nummerierten Liste von Entscheidungen, darunter der Rückverweis aus einer Architekturentscheidung."
+      />
+    </Spotlight>
+  </div>
+
+  <Facts
+    items={[
+      { value: String(figures.templates), label: 'Vorlagen, vom Artikel bis zum Geschäftsbrief' },
+      { value: `${figures.trashDays} Tage`, label: 'bleiben gelöschte Notizen im Papierkorb' },
+      { value: String(figures.systems), label: 'Systeme: macOS, Windows, Linux' },
+      { value: '0', label: 'Konten oder Server nötig' },
+    ]}
+  />
+
+  <Keymap
+    heading="Die wichtigsten Tastenkürzel"
+    groups={[
+      {
+        heading: 'Schreiben',
+        items: [
+          { label: 'Neues Dokument aus Vorlage', keys: ['Cmd/Strg', 'N'] },
+          { label: 'Druckvorschau', keys: ['Cmd/Strg', 'Shift', 'V'] },
+          { label: 'PDF exportieren', keys: ['Cmd/Strg', 'Shift', 'E'] },
+        ],
+      },
+      {
+        heading: 'Notizen',
+        items: [
+          { label: 'Neue Notiz', keys: ['Cmd/Strg', 'Shift', 'N'] },
+          { label: 'Schnellöffner', keys: ['Cmd/Strg', 'P'] },
+          { label: 'Notiz des Tages', keys: ['Cmd/Strg', 'Shift', 'J'] },
+          { label: 'Notizen durchsuchen', keys: ['Cmd/Strg', 'Shift', 'F'] },
+          { label: 'Fokus-Modus', keys: ['Cmd/Strg', 'Shift', 'Enter'] },
+        ],
+      },
+    ]}
+  />
+
+  <Quickstart
+    lang="de"
+    lead="Fertige Downloads für macOS und Linux liegen in den GitHub-Releases. Unter Windows oder für den aktuellen Stand von master wird DevMark aus dem Quellcode gebaut: Mit einer Rust-Toolchain sind das drei Zeilen, und unter macOS macht ein Skript daraus eine App."
+    steps={[
+      'Rust mit <code>rustup</code> installieren.',
+      'Das Repository klonen und DevMark mit einem Ordner als Workspace starten.',
+      'Unter macOS optional <code>scripts/bundle-macos.sh --install</code> ausführen, für eine App im Programme-Ordner.',
+    ]}
+  >
+    <CodeBlock code={build.de} lang="sh" title="Terminal" label="Bauen und starten" />
+  </Quickstart>
+
+  <Faq
+    lang="de"
+    items={[
+      {
+        q: 'Gibt es fertige Downloads?',
+        a: 'Ja. Die GitHub-Releases enthalten eine Universal-App für macOS und ein Archiv für Linux (x86_64), jeweils mit Prüfsumme und signierter Build-Provenance. Auf anderen Systemen wird DevMark aus dem Repository gebaut.',
+      },
+      {
+        q: 'Was passiert mit meinen Notizen, wenn ich DevMark nicht mehr nutze?',
+        a: 'Nichts. Sie sind Markdown-Dateien in einem normalen Ordner, Links sind relative Links. Der Index für Suche und Verlauf liegt getrennt davon.',
+      },
+      {
+        q: 'Muss Typst oder LaTeX installiert sein?',
+        a: 'Nein. Der Typst-Satz ist eingebaut und läuft offline. Typst-Pakete kommen nur aus dem lokalen Cache.',
+      },
+      {
+        q: 'In welcher Sprache ist die Oberfläche?',
+        a: 'Auf Deutsch. Die Dokumentation ist englisch und nennt die Menüpunkte so, wie sie in der App stehen.',
+      },
+    ]}
+  />
+
+  <CallToAction
+    title="Download für macOS und Linux, oder aus dem Quellcode bauen."
+    href={url('docs/getting-started/installation/')}
+    label="Zur Installation (englisch)"
+  />
+</Base>
+
+<style>
+  .diagram :global(svg) {
+    width: 100%;
+    height: auto;
+  }
+</style>

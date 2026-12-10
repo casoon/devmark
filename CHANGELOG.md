@@ -7,6 +7,7 @@ All notable changes to DevMark are listed here. DevMark follows
 
 ### Added
 
+- **Pages:** a German start page at [/de/](https://casoon.github.io/devmark/de/), linked from the language switch; the docs stay English.
 - **Interface:** quick open (`Cmd/Ctrl-P`) also lists commands that so far existed only in the menu (“Notizordner wählen …“, “Backup jetzt erstellen“, “Auswahl als Notiz“ and others), so they work on Linux and Windows too.
 - **Notes:** when a note changed on disk between opening and saving, a notification names the conflict copy `Name (Konflikt).md` and the editor reloads the on-disk version, so the next autosave cannot overwrite it (#16). Notes that cannot be read are reported once after start and rescan.
 - **Workspace:** saving a file that changed on disk since it was loaded asks “Überschreiben“ or “Abbrechen“ first (#16).
