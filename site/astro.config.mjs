@@ -23,7 +23,7 @@ export default defineConfig({
       version,
       license: 'Apache-2.0 OR MIT',
       lang: 'en',
-      casoon: { path: '/tool-engineering/', label: 'Tool Engineering' },
+      casoon: { path: '/softwareentwicklung/', label: 'Softwareentwicklung' },
       showcase: false,
       docsGroups: {
         'getting-started': 'Getting started',

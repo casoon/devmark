@@ -23,7 +23,7 @@ All notable changes to DevMark are listed here. DevMark follows
 - **Notes:** the note list, search and autosave no longer read the full text of every note; tags are fetched in one query and the title index is rebuilt only after renames and structural changes (#21).
 - **Notes:** the vault scan on window activation runs in the background and the index is updated in a single transaction, which also speeds up the first indexing of large folders (#22).
 - **Pages:** the project site uses the current shared theme (0.27.0).
-- **Pages:** the home page offers the release downloads for macOS and Linux, shows quick open, today's note, the task view and `devmark --note`, and the footer links the Tool Engineering page on casoon.de.
+- **Pages:** the home page offers the release downloads for macOS and Linux, shows quick open, today's note, the task view and `devmark --note`, and the footer links the Softwareentwicklung page on casoon.de.
 
 ### Fixed
 
