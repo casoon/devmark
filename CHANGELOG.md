@@ -21,7 +21,7 @@ All notable changes to DevMark are listed here. DevMark follows
 - **Editor:** word count and outline update 200 ms after the last keystroke, and the preview takes the text only when its delay has passed, so typing in large files no longer copies the document per key (#23).
 - **Notes:** the note list, search and autosave no longer read the full text of every note; tags are fetched in one query and the title index is rebuilt only after renames and structural changes (#21).
 - **Notes:** the vault scan on window activation runs in the background and the index is updated in a single transaction, which also speeds up the first indexing of large folders (#22).
-- **Pages:** the project site uses the current shared theme (0.23.2).
+- **Pages:** the project site uses the current shared theme (0.27.0).
 
 ### Fixed
 
