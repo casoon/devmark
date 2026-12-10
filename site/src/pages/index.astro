@@ -32,12 +32,13 @@ cargo run -p devmark -- ~/projects/my-text`;
 <Base>
   <Hero
     layout="editorial"
-    title="Code, notes and writing – one editor."
+    title="Desktop editor for code, notes and Markdown or Typst documents."
     lead="DevMark is a desktop editor for people who move between project files, notes and long-form text. Markdown and Typst with a live print preview and PDF export, notes as plain Markdown files – local, no account, no server."
   >
     <Install
       commands={[
-        { label: 'macOS app', command: 'scripts/bundle-macos.sh --install' },
+        { label: 'macOS', command: "gh release download -R casoon/devmark -p 'DevMark-*-macos-universal.zip'" },
+        { label: 'Linux', command: "gh release download -R casoon/devmark -p 'devmark-*-linux-x86_64.tar.gz'" },
         { label: 'cargo', command: 'cargo run -p devmark -- <folder>' },
       ]}
     />
@@ -148,6 +149,8 @@ cargo run -p devmark -- ~/projects/my-text`;
       points={[
         '**Find:** full-text search, `#tags` in the text or the frontmatter, favorites.',
         '**Link:** `[[` inserts a relative Markdown link; renaming and moving update it, backlinks show below the note.',
+        '**Get around:** quick open (`Cmd/Ctrl-P`) for notes and files, today’s note in `Journal/`, nested tags as a tree, and one view of the open tasks across all notes.',
+        '**Capture from outside:** `devmark --note "…"` appends a dated entry to `Inbox.md` without opening a window.',
         '**Sync:** put the notes folder into iCloud Drive, Nextcloud, Dropbox or Syncthing – or keep it as a Git repository.',
       ]}
       links={[
@@ -186,6 +189,8 @@ cargo run -p devmark -- ~/projects/my-text`;
         heading: 'Notes',
         items: [
           { label: 'New note', keys: ['Cmd/Ctrl', 'Shift', 'N'] },
+          { label: 'Quick open', keys: ['Cmd/Ctrl', 'P'] },
+          { label: 'Today’s note', keys: ['Cmd/Ctrl', 'Shift', 'J'] },
           { label: 'Search notes', keys: ['Cmd/Ctrl', 'Shift', 'F'] },
           { label: 'Focus mode', keys: ['Cmd/Ctrl', 'Shift', 'Enter'] },
         ],
@@ -194,7 +199,7 @@ cargo run -p devmark -- ~/projects/my-text`;
   />
 
   <Quickstart
-    lead="DevMark is built from source. With a Rust toolchain it takes three lines; on macOS a script turns it into an app."
+    lead="Prebuilt downloads for macOS and Linux are on the GitHub releases. On Windows, or for the current master, build from source: with a Rust toolchain it takes three lines, and on macOS a script turns the build into an app."
     steps={[
       'Install Rust with <code>rustup</code>.',
       'Clone the repository and start it with a folder as the workspace.',
@@ -226,7 +231,7 @@ cargo run -p devmark -- ~/projects/my-text`;
   />
 
   <CallToAction
-    title={'Build it, start it, write.'}
+    title="Download for macOS and Linux, or build from source."
     href={url('docs/getting-started/installation/')}
     label="Go to installation"
   />
