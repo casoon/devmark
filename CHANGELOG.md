@@ -36,6 +36,14 @@ All notable changes to DevMark are listed here. DevMark follows
 - **Workspace:** closing a modified file tab asks to save, discard or cancel instead of dropping the changes silently; the tab close button and “Wiederherstellen“ are at least 24 px high.
 - **Notes:** failed saving, trashing, restoring, deleting, moving, favouriting and folder renaming show an error instead of a success message or nothing; quitting or switching the notes folder is stopped while a note cannot be saved.
 - **Notes:** Escape cancels renaming a folder instead of applying the half-typed name.
+- **Notes:** on a second computer or with a new index, notes in the trash get the full 30 days instead of being deleted for good on the next start.
+- **Notes:** typing on in an open note whose file was deleted or renamed outside DevMark saves it again and says so, instead of dropping the text while showing it as saved.
+- **Notes:** renaming or deleting a folder no longer lets the next autosave overwrite a note that changed on disk just before.
+- **Notes:** restoring an earlier version first keeps a change made on disk and the text just typed in the history.
+- **Notes:** the block view follows changes made outside it instead of writing its old text back, and formatting applies to the block being edited.
+- **Workspace:** a note or file open in both halves of the split view shares its text, so saving always writes what was typed last.
+- **Workspace:** quitting right after closing a tab still asks about other files with unsaved changes.
+- **Export:** converting to Typst again asks before it replaces a `.typ` file that was edited by hand or has unsaved changes.
 
 ## [0.4.0] - 2026-11-13
 
