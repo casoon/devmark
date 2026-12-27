@@ -35,9 +35,9 @@ impl Fixture {
     fn new(cx: &mut TestAppContext) -> (Self, VisualTestContext) {
         let environment = ENVIRONMENT.lock().unwrap_or_else(|err| err.into_inner());
         let dir = std::env::temp_dir().join(format!(
-            "devmark-window-{}-{:?}",
+            "devmark-window-{}-{}",
             std::process::id(),
-            std::time::Instant::now()
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
         ));
         std::fs::create_dir_all(dir.join("work")).unwrap();
         // SAFETY: Nur diese Tests lesen die Variablen, und ENVIRONMENT lässt einen nach dem
