@@ -27,6 +27,20 @@ pub struct BlockView {
     active: Option<Active>,
 }
 
+impl BlockView {
+    pub fn new(text: &str) -> Self {
+        Self {
+            blocks: blocks::split(text),
+            active: None,
+        }
+    }
+
+    /// Eingabefeld des Blocks, der gerade bearbeitet wird.
+    pub fn active_input(&self) -> Option<Entity<TextareaState>> {
+        self.active.as_ref().map(|active| active.input.clone())
+    }
+}
+
 fn start_of(blocks: &[Block], ix: usize) -> usize {
     blocks.iter().take(ix).map(|b| b.text.len()).sum()
 }
@@ -70,10 +84,7 @@ impl Workspace {
         } else {
             let text = buffer.editor.read(cx).value().to_string();
             if let Some(buffer) = self.active_buffer_mut() {
-                buffer.blocks = Some(BlockView {
-                    blocks: blocks::split(&text),
-                    active: None,
-                });
+                buffer.blocks = Some(BlockView::new(&text));
             }
         }
         cx.notify();
@@ -98,7 +109,7 @@ impl Workspace {
     }
 
     /// Block `ix` zum Bearbeiten öffnen; `end` setzt den Cursor ans Ende statt an den Anfang.
-    fn activate_block(
+    pub(crate) fn activate_block(
         &mut self,
         ix: usize,
         end: bool,

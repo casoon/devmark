@@ -283,6 +283,8 @@ pub struct Notes {
     /// Gespeicherte Stände, die wegen einer Änderung auf der Platte als Konfliktkopie
     /// (Notiz-ID, ID der Kopie) abgelegt wurden; siehe [`Notes::take_conflicts`].
     conflicts: Vec<(String, String)>,
+    /// Beim Speichern neu angelegte Notizen; siehe [`Notes::take_recreated`].
+    recreated: Vec<String>,
     /// Mindestabstand zwischen zwei automatischen Revisionen.
     pub revision_interval_ms: i64,
 }
@@ -474,6 +476,7 @@ impl Notes {
             store,
             unreadable: Vec::new(),
             conflicts: Vec::new(),
+            recreated: Vec::new(),
             revision_interval_ms: 10 * 60 * 1000,
         };
         notes.rescan()?;
@@ -496,6 +499,12 @@ impl Notes {
     /// Konfliktkopien seit dem letzten Aufruf als (Notiz-ID, ID der Kopie `Name (Konflikt).md`).
     pub fn take_conflicts(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.conflicts)
+    }
+
+    /// Notizen seit dem letzten Aufruf, deren Datei außerhalb gelöscht oder umbenannt war und
+    /// die [`Notes::save_content`] deshalb neu angelegt hat.
+    pub fn take_recreated(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.recreated)
     }
 
     /// Datei einer Notiz.
@@ -558,6 +567,7 @@ impl Notes {
         let stale = |id: &String| current.get(id) != scan.known.get(id);
         let device = self.store.device_id().to_string();
         self.unreadable = scan.unreadable;
+        let now = now_ms();
         let mut changed = false;
         let tx = self.store.transaction()?;
         for entry in scan.changed.iter().filter(|e| !stale(&e.id)) {
@@ -568,7 +578,9 @@ impl Notes {
                 &entry.content,
                 entry.created,
                 entry.modified,
-                entry.trash.then_some(entry.modified),
+                // Wann die Datei in den Papierkorb kam, ist hier unbekannt (neuer Index, anderer
+                // Rechner); die Änderungszeit wäre oft älter als die Aufbewahrungsfrist.
+                entry.trash.then_some(now),
             )?;
             changed = true;
         }
@@ -725,7 +737,7 @@ impl Notes {
     /// nie anders benannt), wird die Datei mit umbenannt; zurück kommen die Umbenennungen.
     pub fn save_content(&mut self, id: &str, content: &str) -> Result<Moves> {
         let Some(current) = self.get(id)? else {
-            return Ok(Vec::new());
+            return self.save_unindexed(id, content);
         };
         if current.content == content {
             return Ok(Vec::new());
@@ -753,6 +765,29 @@ impl Notes {
             return self.rename(id, &display_title("", content));
         }
         Ok(Vec::new())
+    }
+
+    /// Speichern einer Notiz, die nicht (mehr) im Index steht: Die Datei wurde außerhalb gelöscht
+    /// oder umbenannt und entsteht neu. Liegt dort inzwischen eine andere, geht der Text als
+    /// Konfliktkopie daneben; eine nicht lesbare bleibt unangetastet (Fehler).
+    fn save_unindexed(&mut self, id: &str, content: &str) -> Result<Moves> {
+        match std::fs::read_to_string(self.path_of(id)) {
+            Ok(disk) => {
+                self.index(id, &disk, None)?;
+                if disk != content
+                    && let Some(current) = self.get(id)?
+                {
+                    self.save_conflict(&current, content)?;
+                }
+                Ok(Vec::new())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.write(id, content)?;
+                self.recreated.push(id.to_string());
+                Ok(Vec::new())
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Hat sich die Datei seit dem Indexieren von außen geändert (mtime, dann Inhalt)?
@@ -865,14 +900,6 @@ impl Notes {
                 }
                 self.write(&document.id, &content)?;
             }
-        }
-        // Mtime nach dem Verschieben übernehmen, sonst liest der nächste Abgleich neu ein.
-        for (_, new) in moves {
-            let modified = mtime_ms(&self.path_of(new));
-            self.store.conn().execute(
-                "UPDATE documents SET updated_at = ?1 WHERE id = ?2",
-                params![modified, new],
-            )?;
         }
         Ok(())
     }
@@ -998,8 +1025,8 @@ impl Notes {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Stellt eine Revision wieder her; der aktuelle Stand wird vorher selbst gesichert.
-    /// Der Dateiname bleibt.
+    /// Stellt eine Revision wieder her; der aktuelle Stand wird vorher selbst gesichert, bei
+    /// einer Änderung von außen auch der auf der Platte. Der Dateiname bleibt.
     pub fn restore_revision(&mut self, revision_id: &str) -> Result<bool> {
         let revision: Option<(String, String)> = self
             .store
@@ -1017,6 +1044,16 @@ impl Notes {
             return Ok(false);
         };
         self.snapshot(&current)?;
+        if self.changed_on_disk(&current) {
+            match std::fs::read_to_string(self.path_of(&document_id)) {
+                Ok(disk) => self.snapshot(&Document {
+                    content: disk,
+                    ..current
+                })?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
         self.write(&document_id, &content)?;
         Ok(true)
     }
@@ -1086,6 +1123,8 @@ impl Notes {
         if old == new {
             return Ok(Vec::new());
         }
+        // Wie in `move_note`: erst Änderungen von außen einlesen.
+        self.rescan()?;
         std::fs::rename(self.path_of(old), self.path_of(new))?;
         let prefix = format!("{old}/");
         let moves: Moves = self
@@ -1660,7 +1699,10 @@ pub(crate) mod tests {
         n.rescan().unwrap();
         assert!(n.get("Latin.md").unwrap().is_none());
         assert_eq!(n.unreadable(), ["Latin.md"]);
-        assert!(n.save_content("Latin.md", "x").unwrap().is_empty());
+        assert!(
+            n.save_content("Latin.md", "x").is_err(),
+            "kein stiller Verlust"
+        );
         assert_eq!(std::fs::read(dir.join("Latin.md")).unwrap(), bytes);
         // Wird eine indexierte Notiz unlesbar, bleiben Index und Datei erhalten.
         n.create("Gut", "alt", None).unwrap();
@@ -1725,6 +1767,69 @@ pub(crate) mod tests {
         n.save_content("Plan.md", "danach").unwrap();
         assert_eq!(read(&dir, "Plan.md"), "danach");
         assert!(n.take_conflicts().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn saving_a_note_removed_or_renamed_outside_recreates_it() {
+        let (mut n, dir) = vault();
+        let note = n.create("Alt", "Text", None).unwrap();
+        std::fs::rename(dir.join("Alt.md"), dir.join("Neu.md")).unwrap();
+        n.rescan().unwrap();
+        n.save_content(&note.id, "Text, weiter getippt").unwrap();
+        assert_eq!(read(&dir, "Alt.md"), "Text, weiter getippt");
+        assert_eq!(read(&dir, "Neu.md"), "Text");
+        assert_eq!(n.take_recreated(), ["Alt.md"]);
+        assert!(n.take_recreated().is_empty());
+
+        // Inzwischen liegt dort eine andere, noch nicht eingelesene Datei: Konfliktkopie.
+        std::fs::remove_file(dir.join("Alt.md")).unwrap();
+        n.rescan().unwrap();
+        std::fs::write(dir.join("Alt.md"), "von Sync").unwrap();
+        n.save_content(&note.id, "mein Stand").unwrap();
+        assert_eq!(read(&dir, "Alt.md"), "von Sync");
+        assert_eq!(read(&dir, "Alt (Konflikt).md"), "mein Stand");
+        assert_eq!(n.take_conflicts().len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn folder_changes_keep_externally_changed_notes() {
+        let (mut n, dir) = vault();
+        n.create("Plan", "alt", Some("Arbeit/Haus")).unwrap();
+        let path = dir.join("Arbeit/Haus/Plan.md");
+        std::fs::write(&path, "von Sync 1").unwrap();
+        set_mtime(&path, 1_000_000);
+        n.rename_folder("Arbeit/Haus", "Garten").unwrap();
+        let id = "Arbeit/Garten/Plan.md";
+        assert_eq!(n.get(id).unwrap().unwrap().content, "von Sync 1");
+
+        std::fs::write(dir.join(id), "von Sync 2").unwrap();
+        set_mtime(&dir.join(id), 2_000_000);
+        n.delete_folder("Arbeit").unwrap();
+        let id = "Garten/Plan.md";
+        assert_eq!(n.get(id).unwrap().unwrap().content, "von Sync 2");
+        assert!(!n.rescan().unwrap());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn restoring_a_revision_keeps_an_external_change_in_the_history() {
+        let (mut n, dir) = vault();
+        let note = n.create("Plan", "v1", None).unwrap();
+        n.save_content(&note.id, "v2").unwrap();
+        std::fs::write(dir.join("Plan.md"), "von Sync").unwrap();
+        set_mtime(&dir.join("Plan.md"), 1_000_000);
+        let first = n.revisions(&note.id).unwrap()[0].id.clone();
+        n.restore_revision(&first).unwrap();
+        assert_eq!(read(&dir, "Plan.md"), "v1");
+        let history: Vec<_> = n
+            .revisions(&note.id)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.content)
+            .collect();
+        assert_eq!(history, ["von Sync", "v2", "v1"]);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1939,6 +2044,20 @@ pub(crate) mod tests {
         assert_eq!(n.purge_trash(0).unwrap(), 1);
         assert!(n.get(&trashed).unwrap().is_none());
         assert!(!dir.join(".trash/Weg.md").exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn new_index_gives_trashed_notes_the_full_retention() {
+        let (mut n, dir) = vault();
+        let doc = n.create("Alt", "lange nicht bearbeitet", None).unwrap();
+        set_mtime(&dir.join("Alt.md"), 1_000_000);
+        n.rescan().unwrap();
+        n.trash(&doc.id).unwrap();
+        // Zweiter Rechner: derselbe Ordner, neuer Index.
+        let mut other = Notes::with_store(&dir, Store::open_in_memory().unwrap()).unwrap();
+        assert_eq!(other.purge_trash(30 * 24 * 60 * 60 * 1000).unwrap(), 0);
+        assert!(dir.join(".trash/Alt.md").exists());
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -6,6 +6,8 @@ mod blocks_ui;
 mod fonts;
 mod notes_ui;
 mod quick_open;
+#[cfg(test)]
+mod workspace_tests;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -16,8 +18,9 @@ use std::time::{Duration, Instant};
 
 use devmark_writing::authoring::{self, Action as Format, Syntax, Tabstops};
 use devmark_writing::templates::{DocInfo, DocType};
-use devmark_writing::{Options, compile_pdf, markdown_to_typst, render_pages};
+use devmark_writing::{Conversion, Options, compile_pdf, markdown_to_typst, render_pages};
 use gpui_kit::assets::{Assets, IconName as AssetIcon, icon_assets};
+use gpui_kit::base::input::{InputBaseState, InputModeKind};
 use gpui_kit::component::{
     ActiveTheme, Icon, IconName, Selectable, Sizable, Theme, TitleBar, WindowExt,
     button::{Button, ButtonVariants as _},
@@ -342,6 +345,47 @@ impl Buffer {
     fn label(&self) -> String {
         self.title.clone().unwrap_or_else(|| file_name(&self.path))
     }
+
+    /// Zeigt dieser Tab dasselbe Dokument (Notiz bzw. Workspace-Datei)?
+    fn shows(&self, path: &Path, note_id: Option<&str>) -> bool {
+        self.path == path && self.note_id.as_deref() == note_id
+    }
+
+    /// Ersetzt den Text von außen (Nachladen, Verlauf, andere Split-Hälfte); Cursor und
+    /// Bildlauf bleiben. Die Blockansicht wird neu zerlegt, sonst schriebe die nächste Eingabe
+    /// dort ihren alten Stand zurück.
+    fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut App) {
+        self.editor.update(cx, |state, cx| {
+            let (selection, scroll) = (state.selected_range(), state.scroll_offset());
+            state.set_value(text.to_string(), window, cx);
+            let end = text.len();
+            state.set_selected_range(selection.start.min(end)..selection.end.min(end), cx);
+            state.set_scroll_offset(scroll, cx);
+        });
+        self.tabstops = None;
+        if self.blocks.is_some() {
+            self.blocks = Some(blocks_ui::BlockView::new(text));
+        }
+    }
+}
+
+/// Wendet eine Formatieraktion auf den Text eines Eingabefelds an und markiert das Ergebnis.
+fn apply_format<M: InputModeKind>(
+    state: &mut InputBaseState<M>,
+    action: Format,
+    syntax: Syntax,
+    window: &mut Window,
+    cx: &mut Context<InputBaseState<M>>,
+) -> Option<Tabstops> {
+    let text = state.value().to_string();
+    let edit = authoring::apply(action, syntax, &text, state.selected_range());
+    for change in edit.changes.iter().rev() {
+        state.set_selected_range(change.range.clone(), cx);
+        state.replace(change.text.clone(), window, cx);
+    }
+    state.set_selected_range(edit.selection(), cx);
+    state.focus(window, cx);
+    Tabstops::new(edit.placeholders, state.value().to_string())
 }
 
 #[derive(Default)]
@@ -674,12 +718,22 @@ impl Workspace {
     fn open_buffer(
         &mut self,
         path: PathBuf,
-        content: String,
+        mut content: String,
         note: Option<(String, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let pane_ix = self.active_pane;
+        // Schon in der anderen Split-Hälfte offen: deren Stand samt ungesicherten Eingaben gilt.
+        let twin = self
+            .panes
+            .iter()
+            .flat_map(|pane| pane.buffers.iter())
+            .find(|b| b.shows(&path, note.as_ref().map(|(id, _)| id.as_str())))
+            .map(|b| (b.editor.read(cx).value(), b.dirty, b.saved_at));
+        if let Some((text, ..)) = &twin {
+            content = text.to_string();
+        }
         let language = language_for(&path);
         let syntax = Syntax::for_path(&path);
 
@@ -749,7 +803,13 @@ impl Workspace {
             None => (None, None),
         };
         // Notizen: Stand setzt `open_note` aus der Datenbank.
-        let saved_at = note_id.is_none().then(|| file_modified_ms(&path)).flatten();
+        let (dirty, saved_at) = match twin {
+            Some((_, dirty, saved_at)) => (dirty, saved_at),
+            None => (
+                false,
+                note_id.is_none().then(|| file_modified_ms(&path)).flatten(),
+            ),
+        };
         let stats = syntax
             .map(|syntax| DocStats::of(syntax, &editor.read(cx).value(), note_id.is_some()))
             .unwrap_or_default();
@@ -758,7 +818,7 @@ impl Workspace {
             path,
             editor,
             syntax,
-            dirty: false,
+            dirty,
             note_id,
             title,
             assist: buffer_assist,
@@ -780,27 +840,91 @@ impl Workspace {
         if let Some(buffer) = self.buffer_for_editor(editor) {
             buffer.dirty = true;
             note_id = buffer.note_id.clone();
-            if let Some(syntax) = buffer.syntax {
-                let is_note = note_id.is_some();
-                let editor = editor.clone();
-                buffer.stats_task = cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(STATS_DELAY).await;
-                    this.update(cx, |this, cx| {
-                        let text = editor.read(cx).value();
-                        if let Some(buffer) = this.buffer_for_editor(&editor) {
-                            buffer.stats = DocStats::of(syntax, &text, is_note);
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                });
-            }
         }
+        self.schedule_stats(editor, cx);
+        self.sync_twins_later(editor, cx);
         if let Some(note_id) = note_id {
             self.schedule_note_save(note_id, cx);
         }
         if self.active_buffer().is_some_and(|b| &b.editor == editor) {
             self.schedule_preview(Duration::from_millis(400), cx);
+        }
+        cx.notify();
+    }
+
+    /// Wortzahl, Gliederung und Tags kurz nach der letzten Eingabe neu berechnen.
+    fn schedule_stats(&mut self, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffer_for_editor(editor) else {
+            return;
+        };
+        let Some(syntax) = buffer.syntax else {
+            return;
+        };
+        let is_note = buffer.note_id.is_some();
+        let editor = editor.clone();
+        buffer.stats_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STATS_DELAY).await;
+            this.update(cx, |this, cx| {
+                let text = editor.read(cx).value();
+                if let Some(buffer) = this.buffer_for_editor(&editor) {
+                    buffer.stats = DocStats::of(syntax, &text, is_note);
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+    }
+
+    /// Ist dasselbe Dokument auch in der anderen Split-Hälfte offen, zieht es jede Eingabe nach.
+    /// Sonst hätten beide Tabs eigene Stände, und Speichern schriebe womöglich den alten.
+    fn sync_twins_later(&mut self, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
+        let Some((path, note_id)) = self
+            .buffer_for_editor(editor)
+            .map(|b| (b.path.clone(), b.note_id.clone()))
+        else {
+            return;
+        };
+        let open = self.panes.iter().flat_map(|pane| pane.buffers.iter());
+        if open.filter(|b| b.shows(&path, note_id.as_deref())).count() < 2 {
+            return;
+        }
+        let (handle, this, editor) = (self.window_handle, cx.entity().downgrade(), editor.clone());
+        cx.defer(move |cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| this.sync_twins(&editor, window, cx))
+                        .ok()
+                })
+                .ok();
+        });
+    }
+
+    fn sync_twins(
+        &mut self,
+        editor: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, note_id, dirty)) = self
+            .buffer_for_editor(editor)
+            .map(|b| (b.path.clone(), b.note_id.clone(), b.dirty))
+        else {
+            return;
+        };
+        let text = editor.read(cx).value();
+        let mut twins = Vec::new();
+        for buffer in self
+            .panes
+            .iter_mut()
+            .flat_map(|pane| pane.buffers.iter_mut())
+            .filter(|b| &b.editor != editor && b.shows(&path, note_id.as_deref()))
+        {
+            buffer.set_text(&text, window, cx);
+            buffer.dirty = dirty;
+            twins.push(buffer.editor.clone());
+        }
+        for twin in &twins {
+            self.schedule_stats(twin, cx);
         }
         cx.notify();
     }
@@ -836,8 +960,10 @@ impl Workspace {
             );
             cx.spawn_in(window, async move |this, cx| {
                 if answer.await == Ok(0) {
-                    this.update_in(cx, |this, window, cx| this.save_file_at(&path, window, cx))
-                        .ok();
+                    this.update_in(cx, |this, window, cx| {
+                        this.save_file_at(&path, window, cx);
+                    })
+                    .ok();
                 }
             })
             .detach();
@@ -846,30 +972,37 @@ impl Workspace {
         self.save_file_at(&path, window, cx);
     }
 
-    fn save_file_at(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(buffer) = self
+    /// Schreibt die offene Datei; `false`, wenn das fehlschlug.
+    fn save_file_at(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(content) = self
+            .panes
+            .iter()
+            .flat_map(|pane| pane.buffers.iter())
+            .find(|b| b.shows(path, None))
+            .map(|b| b.editor.read(cx).value())
+        else {
+            return true;
+        };
+        if let Err(err) = devmark_notes::write_atomic(path, content.as_bytes()) {
+            let message = format!(
+                "„{}“ konnte nicht gespeichert werden: {err}",
+                file_name(path)
+            );
+            window.push_notification(Notification::error(message), cx);
+            return false;
+        }
+        let saved_at = file_modified_ms(path).or_else(|| Some(now_ms()));
+        for buffer in self
             .panes
             .iter_mut()
             .flat_map(|pane| pane.buffers.iter_mut())
-            .find(|b| b.path == path && b.note_id.is_none())
-        else {
-            return;
-        };
-        let content = buffer.editor.read(cx).value();
-        match devmark_notes::write_atomic(&buffer.path, content.as_bytes()) {
-            Ok(()) => {
-                buffer.dirty = false;
-                buffer.saved_at = file_modified_ms(&buffer.path).or_else(|| Some(now_ms()));
-            }
-            Err(err) => {
-                let message = format!(
-                    "„{}“ konnte nicht gespeichert werden: {err}",
-                    file_name(&buffer.path)
-                );
-                window.push_notification(Notification::error(message), cx);
-            }
+            .filter(|b| b.shows(path, None))
+        {
+            buffer.dirty = false;
+            buffer.saved_at = saved_at;
         }
         cx.notify();
+        true
     }
 
     fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
@@ -992,26 +1125,14 @@ impl Workspace {
                         return;
                     };
                     match choice {
-                        0 => {
-                            let buffer = &mut this.panes[pane_ix].buffers[ix];
-                            let content = buffer.editor.read(cx).value();
-                            if let Err(err) = std::fs::write(&buffer.path, content.as_bytes()) {
-                                window.push_notification(
-                                    Notification::error(format!(
-                                        "„{}“ konnte nicht gespeichert werden: {err}",
-                                        file_name(&buffer.path)
-                                    )),
-                                    cx,
-                                );
-                                return;
-                            }
-                        }
-                        1 => {}
+                        0 if !this.save_file_at(&path, window, cx) => return,
+                        0 | 1 => {}
                         _ => return,
                     }
                     let pane = &mut this.panes[pane_ix];
                     pane.buffers.remove(ix);
                     pane.active = pane.active.min(pane.buffers.len().saturating_sub(1));
+                    this.focus_active(window, cx);
                     cx.notify();
                 })
                 .ok();
@@ -1021,7 +1142,20 @@ impl Workspace {
         }
         pane.buffers.remove(pane.active);
         pane.active = pane.active.min(pane.buffers.len().saturating_sub(1));
+        self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Fokus nach dem Schließen eines Tabs auf den nächsten Editor, sonst auf den Workspace.
+    /// Bliebe er auf dem entfernten Editor, kämen Tastenkürzel nicht mehr an.
+    fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_buffer().filter(|b| b.blocks.is_none()) {
+            Some(buffer) => {
+                let editor = buffer.editor.clone();
+                editor.update(cx, |state, cx| state.focus(window, cx));
+            }
+            None => self.focus_handle.focus(window, cx),
+        }
     }
 
     fn toggle_split(&mut self, _: &ToggleSplit, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1179,16 +1313,23 @@ impl Workspace {
             );
             return;
         }
-        let tabstops = buffer.editor.clone().update(cx, |state, cx| {
-            let text = state.value().to_string();
-            let edit = authoring::apply(action, syntax, &text, state.selected_range());
-            for change in edit.changes.iter().rev() {
-                state.set_selected_range(change.range.clone(), cx);
-                state.replace(change.text.clone(), window, cx);
+        if let Some(view) = &buffer.blocks {
+            // In der Blockansicht ist der Editor verdeckt; geschrieben wird im aktiven Block.
+            match view.active_input() {
+                Some(input) => {
+                    input.update(cx, |state, cx| {
+                        apply_format(state, action, syntax, window, cx)
+                    });
+                }
+                None => window.push_notification(
+                    Notification::info("Zum Formatieren erst einen Block anklicken."),
+                    cx,
+                ),
             }
-            state.set_selected_range(edit.selection(), cx);
-            state.focus(window, cx);
-            Tabstops::new(edit.placeholders, state.value().to_string())
+            return;
+        }
+        let tabstops = buffer.editor.clone().update(cx, |state, cx| {
+            apply_format(state, action, syntax, window, cx)
         });
         if let Some(buffer) = self.active_buffer_mut() {
             buffer.tabstops = tabstops;
@@ -1374,7 +1515,8 @@ impl Workspace {
             self.ask_export_path(
                 name,
                 move |this, target, window, cx| {
-                    this.write_typst_export(&source, &path, target, window, cx)
+                    let conversion = convert_to_typst(&source, &path, &target);
+                    this.write_typst_export(conversion, target, window, cx)
                 },
                 window,
                 cx,
@@ -1392,20 +1534,45 @@ impl Workspace {
             );
             return;
         }
-        self.write_typst_export(&source, &path, target, window, cx);
+        let conversion = convert_to_typst(&source, &path, &target);
+        // Die Kopfzeile bleibt auch nach Handarbeit an der Datei stehen; weicht der Inhalt ab
+        // oder ist sie ungesichert offen, entscheidet der Nutzer.
+        let unsaved = self
+            .panes
+            .iter()
+            .flat_map(|pane| pane.buffers.iter())
+            .any(|b| b.dirty && b.path == target);
+        let differs =
+            std::fs::read_to_string(&target).is_ok_and(|current| current != conversion.typst);
+        if !unsaved && !differs {
+            self.write_typst_export(conversion, target, window, cx);
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("„{}“ ersetzen?", file_name(&target)),
+            Some("Von Hand gemachte Änderungen in dieser Datei gehen dabei verloren."),
+            &["Ersetzen", "Abbrechen"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update_in(cx, |this, window, cx| {
+                    this.write_typst_export(conversion, target, window, cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     fn write_typst_export(
         &mut self,
-        source: &str,
-        path: &Path,
+        conversion: Conversion,
         target: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut options = Options::for_file(path);
-        options.output_dir = target.parent().map(Path::to_path_buf);
-        let conversion = markdown_to_typst(source, &options);
         if let Err(err) = std::fs::write(&target, &conversion.typst) {
             window.push_notification(
                 Notification::error(format!(
@@ -1469,11 +1636,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for buffer in self.panes.iter().flat_map(|pane| pane.buffers.iter()) {
+        for buffer in self
+            .panes
+            .iter_mut()
+            .flat_map(|pane| pane.buffers.iter_mut())
+        {
             if buffer.path == path {
-                buffer
-                    .editor
-                    .update(cx, |state, cx| state.set_value(content.clone(), window, cx));
+                buffer.set_text(&content, window, cx);
             }
         }
         // Die Änderungsmeldung kommt verzögert; der Inhalt entspricht aber der Datei.
@@ -3121,7 +3290,13 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Von DevMark erzeugte .typ-Dateien dürfen beim erneuten Umwandeln überschrieben werden.
+fn convert_to_typst(source: &str, path: &Path, target: &Path) -> Conversion {
+    let mut options = Options::for_file(path);
+    options.output_dir = target.parent().map(Path::to_path_buf);
+    markdown_to_typst(source, &options)
+}
+
+/// Nur von DevMark erzeugte .typ-Dateien darf das erneute Umwandeln überschreiben.
 fn generated_by_devmark(path: &Path) -> bool {
     std::fs::read_to_string(path)
         .map(|content| {
@@ -3411,7 +3586,6 @@ fn main() -> std::process::ExitCode {
             KeyBinding::new("shift-tab", PrevPlaceholder, Some("Input")),
             KeyBinding::new("escape", EndPlaceholders, Some("Input")),
         ]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_menus([
             Menu::new("DevMark").items([MenuItem::action("DevMark beenden", Quit)]),
             Menu::new("Datei").items([
@@ -3499,6 +3673,7 @@ fn main() -> std::process::ExitCode {
             |window, cx| cx.new(|cx| Workspace::new(root, file, window, cx)),
         )
         .expect("open window");
+        quit_through_workspace(window, workspace.downgrade(), cx);
 
         cx.spawn(async move |cx| {
             use futures::StreamExt as _;
@@ -3517,6 +3692,23 @@ fn main() -> std::process::ExitCode {
         .detach();
     });
     std::process::ExitCode::SUCCESS
+}
+
+/// Beenden, wenn kein Element im Fenster die Aktion annimmt (etwa ohne Fokus): trotzdem über den
+/// Workspace, damit die Rückfrage bei ungesicherten Dateien nie entfällt.
+fn quit_through_workspace(window: AnyWindowHandle, workspace: WeakEntity<Workspace>, cx: &mut App) {
+    cx.on_action(move |_: &Quit, cx| {
+        let workspace = workspace.clone();
+        // Erst nach dem laufenden Update: solange ist das Fenster nicht erreichbar.
+        cx.defer(move |cx| {
+            let asked = window.update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| workspace.quit(&Quit, window, cx))
+            });
+            if !matches!(asked, Ok(Ok(()))) {
+                cx.quit();
+            }
+        });
+    });
 }
 
 /// `file:///Users/x/Notiz%20A.md` → Pfad.

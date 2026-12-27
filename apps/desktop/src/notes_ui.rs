@@ -418,8 +418,8 @@ impl Workspace {
         };
         for buffer in self
             .panes
-            .iter()
-            .flat_map(|pane| pane.buffers.iter())
+            .iter_mut()
+            .flat_map(|pane| pane.buffers.iter_mut())
             .filter(|b| !b.dirty)
         {
             let Some(document) = buffer
@@ -430,9 +430,7 @@ impl Workspace {
                 continue;
             };
             if buffer.editor.read(cx).value() != document.content.as_str() {
-                buffer.editor.update(cx, |editor, cx| {
-                    editor.set_value(document.content, window, cx)
-                });
+                buffer.set_text(&document.content, window, cx);
             }
         }
     }
@@ -803,11 +801,13 @@ impl Workspace {
     }
 
     fn save_note_now(&mut self, id: &str, cx: &mut Context<Self>) -> devmark_notes::Result<()> {
+        // Ohne ungesicherte Eingaben gibt es nichts zu schreiben; eine außerhalb gelöschte Notiz
+        // entstünde sonst schon durch bloßes Ansehen neu.
         let Some(buffer) = self
             .panes
             .iter()
             .flat_map(|pane| pane.buffers.iter())
-            .find(|b| b.note_id.as_deref() == Some(id))
+            .find(|b| b.dirty && b.note_id.as_deref() == Some(id))
         else {
             return Ok(());
         };
@@ -818,6 +818,14 @@ impl Workspace {
         state.save_tasks.remove(id);
         // Folgt der Dateiname der ersten Zeile, benennt das Speichern die Datei mit um.
         let moves = state.notes.save_content(id, &content)?;
+        for note in state.notes.take_recreated() {
+            notify_warning(
+                cx,
+                format!(
+                    "„{note}“ wurde außerhalb von DevMark gelöscht oder umbenannt. Der Text im Editor ist unter diesem Namen neu gespeichert."
+                ),
+            );
+        }
         let conflicts = state.notes.take_conflicts();
         if !conflicts.is_empty() {
             for (note, copy) in &conflicts {
@@ -902,6 +910,7 @@ impl Workspace {
                 pane.active = pane.active.min(pane.buffers.len().saturating_sub(1));
             }
         }
+        self.focus_active(window, cx);
         window.push_notification(
             Notification::info("In den Papierkorb gelegt (30 Tage wiederherstellbar)."),
             cx,
@@ -1147,7 +1156,17 @@ impl Workspace {
         cx.notify();
     }
 
-    fn restore_revision(&mut self, revision_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn restore_revision(
+        &mut self,
+        revision_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Noch nicht gesicherte Eingaben zuerst schreiben, damit auch sie im Verlauf landen.
+        let open = self.notes.as_ref().and_then(|s| s.history.clone());
+        if open.is_some_and(|(id, _)| !self.save_note(&id, window, cx)) {
+            return;
+        }
         let Some(state) = self.notes.as_mut() else {
             return;
         };
@@ -1164,14 +1183,15 @@ impl Workspace {
         let Some(document) = state.notes.get(&note_id).ok().flatten() else {
             return;
         };
-        for buffer in self.panes.iter().flat_map(|pane| pane.buffers.iter()) {
+        for buffer in self
+            .panes
+            .iter_mut()
+            .flat_map(|pane| pane.buffers.iter_mut())
+        {
             if buffer.note_id.as_deref() == Some(note_id.as_str()) {
-                buffer.editor.update(cx, |editor, cx| {
-                    editor.set_value(document.content.clone(), window, cx)
-                });
+                buffer.set_text(&document.content, window, cx);
             }
         }
-        // set_value meldet eine Änderung → Autosave speichert denselben Stand (no-op).
         window.push_notification(
             Notification::success("Früherer Stand wiederhergestellt; der vorige liegt im Verlauf."),
             cx,
