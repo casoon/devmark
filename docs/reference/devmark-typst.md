@@ -14,7 +14,7 @@ cargo run -p devmark-writing --bin devmark-typst -- text.md --pdf
 
 ```text
 devmark-typst <input.md|.mdx|.typ> [-o output.typ] [--pdf [output.pdf]]
-              [--lang de] [--paper a4] [--body-only] [--stdout]
+              [--lang de] [--paper a4] [--body-only] [--stdout] [--force]
 ```
 
 | Option | Effect |
@@ -25,6 +25,9 @@ devmark-typst <input.md|.mdx|.typ> [-o output.typ] [--pdf [output.pdf]]
 | `--paper <size>` | Paper size, if the frontmatter names none |
 | `--body-only` | Output only the body, without the document preamble |
 | `--stdout` | Write Typst to standard output |
+| `--force` | Replace an existing Typst file even if its content differs |
 | `-h`, `--help` | Show usage |
+
+If the Typst file already exists with different content, `devmark-typst` stops with an error and leaves it as it is, since it may have been edited by hand. In a build that converts the same document again and again, pass `--force`.
 
 Which Markdown features are supported and which frontmatter fields apply is described under [Print preview and PDF](../../guides/print-and-pdf/). Everything runs offline; Typst packages are loaded from the local cache only.

@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! devmark-typst <eingabe.md|.mdx|.typ> [-o ausgabe.typ] [--pdf [ausgabe.pdf]]
-//!               [--lang de] [--paper a4] [--body-only] [--stdout]
+//!               [--lang de] [--paper a4] [--body-only] [--stdout] [--force]
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 use devmark_writing::{Options, compile_pdf, markdown_to_typst};
 
-const USAGE: &str = "Aufruf: devmark-typst <eingabe.md|.mdx|.typ> [-o ausgabe.typ] [--pdf [ausgabe.pdf]] [--lang de] [--paper a4] [--body-only] [--stdout]";
+const USAGE: &str = "Aufruf: devmark-typst <eingabe.md|.mdx|.typ> [-o ausgabe.typ] [--pdf [ausgabe.pdf]] [--lang de] [--paper a4] [--body-only] [--stdout] [--force]";
 
 struct Args {
     input: PathBuf,
@@ -20,6 +20,7 @@ struct Args {
     paper: Option<String>,
     body_only: bool,
     stdout: bool,
+    force: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -30,6 +31,7 @@ fn parse_args() -> Result<Args, String> {
     let mut paper = None;
     let mut body_only = false;
     let mut stdout = false;
+    let mut force = false;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -47,6 +49,7 @@ fn parse_args() -> Result<Args, String> {
             "--paper" => paper = Some(args.next().ok_or("--paper braucht einen Wert")?),
             "--body-only" => body_only = true,
             "--stdout" => stdout = true,
+            "--force" => force = true,
             other if other.starts_with('-') => {
                 return Err(format!("Unbekannte Option {other}\n{USAGE}"));
             }
@@ -65,6 +68,7 @@ fn parse_args() -> Result<Args, String> {
         paper,
         body_only,
         stdout,
+        force,
     })
 }
 
@@ -107,6 +111,13 @@ fn run() -> Result<(), String> {
         if args.stdout {
             print!("{}", conversion.typst);
         } else {
+            // Ob Handarbeit darin steckt, ist der Datei nicht anzusehen.
+            if !args.force && differs(&typ_path, &conversion.typst) {
+                return Err(format!(
+                    "{} existiert bereits mit anderem Inhalt – nicht überschrieben. Mit --force ersetzen oder mit -o ein anderes Ziel angeben.",
+                    typ_path.display()
+                ));
+            }
             std::fs::write(&typ_path, &conversion.typst)
                 .map_err(|err| format!("{}: {err}", typ_path.display()))?;
             eprintln!("Typst: {}", typ_path.display());
@@ -127,6 +138,11 @@ fn run() -> Result<(), String> {
         return Err("Für .typ-Eingaben --pdf angeben.".into());
     }
     Ok(())
+}
+
+/// Gibt es die Datei schon, und steht etwas anderes darin?
+fn differs(path: &Path, content: &str) -> bool {
+    path.exists() && !std::fs::read(path).is_ok_and(|current| current == content.as_bytes())
 }
 
 fn parent_dir(path: &Path) -> PathBuf {

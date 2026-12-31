@@ -950,26 +950,61 @@ impl Workspace {
             return;
         };
         let path = buffer.path.clone();
-        if changed_on_disk(buffer.saved_at, file_modified_ms(&path)) {
-            let answer = window.prompt(
-                PromptLevel::Warning,
-                &format!("„{}“ wurde auf der Platte geändert.", file_name(&path)),
-                Some("Beim Speichern gehen die Änderungen von außen verloren."),
-                &["Überschreiben", "Abbrechen"],
-                cx,
-            );
-            cx.spawn_in(window, async move |this, cx| {
-                if answer.await == Ok(0) {
-                    this.update_in(cx, |this, window, cx| {
-                        this.save_file_at(&path, window, cx);
-                    })
-                    .ok();
-                }
+        self.confirm_overwrite(
+            vec![path.clone()],
+            move |this, window, cx| {
+                this.save_file_at(&path, window, cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Führt `then` aus, fragt aber vorher, wenn eine der offenen Dateien seit dem Laden oder
+    /// letzten Speichern von außen geändert wurde. Bei „Abbrechen“ passiert nichts.
+    fn confirm_overwrite(
+        &mut self,
+        paths: Vec<PathBuf>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changed: Vec<String> = paths
+            .iter()
+            .filter(|path| {
+                self.panes
+                    .iter()
+                    .flat_map(|pane| pane.buffers.iter())
+                    .find(|b| b.shows(path, None))
+                    .is_some_and(|b| changed_on_disk(b.saved_at, file_modified_ms(path)))
             })
-            .detach();
-            return;
-        }
-        self.save_file_at(&path, window, cx);
+            .map(|path| file_name(path))
+            .collect();
+        let message = match changed.as_slice() {
+            [] => {
+                then(self, window, cx);
+                return;
+            }
+            [name] => format!("„{name}“ wurde auf der Platte geändert."),
+            names => format!(
+                "{} Dateien wurden auf der Platte geändert: {}.",
+                names.len(),
+                names.join(", ")
+            ),
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            Some("Beim Speichern gehen die Änderungen von außen verloren."),
+            &["Überschreiben", "Abbrechen"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update_in(cx, then).ok();
+            }
+        })
+        .detach();
     }
 
     /// Schreibt die offene Datei; `false`, wenn das fehlschlug.
@@ -1009,19 +1044,22 @@ impl Workspace {
         if !self.save_all_notes(cx) {
             return;
         }
-        let dirty: Vec<String> = self
+        let mut dirty: Vec<PathBuf> = self
             .panes
             .iter()
             .flat_map(|pane| pane.buffers.iter())
             .filter(|b| b.dirty && b.note_id.is_none())
-            .map(|b| file_name(&b.path))
+            .map(|b| b.path.clone())
             .collect();
+        // In beiden Hälften offen zählt einmal.
+        dirty.sort();
+        dirty.dedup();
         if dirty.is_empty() {
             cx.quit();
             return;
         }
         let message = if dirty.len() == 1 {
-            format!("„{}“ hat ungesicherte Änderungen.", dirty[0])
+            format!("„{}“ hat ungesicherte Änderungen.", file_name(&dirty[0]))
         } else {
             format!("{} Dateien haben ungesicherte Änderungen.", dirty.len())
         };
@@ -1037,11 +1075,16 @@ impl Workspace {
                 return;
             };
             this.update_in(cx, |this, window, cx| match choice {
-                0 => {
-                    if this.save_all_files(window, cx) {
-                        cx.quit();
-                    }
-                }
+                0 => this.confirm_overwrite(
+                    dirty,
+                    |this, window, cx| {
+                        if this.save_all_files(window, cx) {
+                            cx.quit();
+                        }
+                    },
+                    window,
+                    cx,
+                ),
                 1 => cx.quit(),
                 _ => {}
             })
@@ -1116,24 +1159,19 @@ impl Workspace {
                 let Ok(choice) = answer.await else {
                     return;
                 };
-                this.update_in(cx, |this, window, cx| {
-                    let Some(ix) = this.panes[pane_ix]
-                        .buffers
-                        .iter()
-                        .position(|b| b.path == path)
-                    else {
-                        return;
-                    };
-                    match choice {
-                        0 if !this.save_file_at(&path, window, cx) => return,
-                        0 | 1 => {}
-                        _ => return,
-                    }
-                    let pane = &mut this.panes[pane_ix];
-                    pane.buffers.remove(ix);
-                    pane.active = pane.active.min(pane.buffers.len().saturating_sub(1));
-                    this.focus_active(window, cx);
-                    cx.notify();
+                this.update_in(cx, |this, window, cx| match choice {
+                    0 => this.confirm_overwrite(
+                        vec![path.clone()],
+                        move |this, window, cx| {
+                            if this.save_file_at(&path, window, cx) {
+                                this.remove_tab(pane_ix, &path, window, cx);
+                            }
+                        },
+                        window,
+                        cx,
+                    ),
+                    1 => this.remove_tab(pane_ix, &path, window, cx),
+                    _ => {}
                 })
                 .ok();
             })
@@ -1141,6 +1179,24 @@ impl Workspace {
             return;
         }
         pane.buffers.remove(pane.active);
+        pane.active = pane.active.min(pane.buffers.len().saturating_sub(1));
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Entfernt den Tab mit `path`, ohne zu sichern.
+    fn remove_tab(
+        &mut self,
+        pane_ix: usize,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = &mut self.panes[pane_ix];
+        let Some(ix) = pane.buffers.iter().position(|b| b.path == path) else {
+            return;
+        };
+        pane.buffers.remove(ix);
         pane.active = pane.active.min(pane.buffers.len().saturating_sub(1));
         self.focus_active(window, cx);
         cx.notify();

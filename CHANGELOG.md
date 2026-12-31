@@ -14,6 +14,7 @@ All notable changes to DevMark are listed here. DevMark follows
 
 ### Changed
 
+- **CLI:** `devmark-typst` no longer replaces an existing `.typ` file with different content; builds that convert the same document repeatedly need the new `--force`. See [devmark-typst](https://casoon.github.io/devmark/docs/reference/devmark-typst/).
 - **Contributors:** CI also runs clippy and the tests on Windows (#20).
 - **Notes:** deleting a note permanently from the trash asks for confirmation first and reports the result.
 - **Interface:** navigation rows, note list rows and the document type choice can be reached with Tab, show a focus ring and react to Enter/Space and the arrow keys; title bar switches and tabs carry labels for screen readers.
@@ -43,6 +44,7 @@ All notable changes to DevMark are listed here. DevMark follows
 - **Notes:** the block view follows changes made outside it instead of writing its old text back, and formatting applies to the block being edited.
 - **Workspace:** a note or file open in both halves of the split view shares its text, so saving always writes what was typed last.
 - **Workspace:** quitting right after closing a tab still asks about other files with unsaved changes.
+- **Workspace:** “Sichern“ when closing a tab or quitting asks before it overwrites a file that changed on disk since it was loaded.
 - **Export:** converting to Typst again asks before it replaces a `.typ` file that was edited by hand or has unsaved changes.
 
 ## [0.4.0] - 2026-11-13
