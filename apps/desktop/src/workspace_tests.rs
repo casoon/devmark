@@ -345,3 +345,53 @@ fn quitting_after_closing_a_tab_asks_about_unsaved_files(cx: &mut TestAppContext
     cx.dispatch_action(Quit);
     assert!(cx.has_pending_prompt());
 }
+
+#[gpui::test]
+fn saving_from_the_close_prompt_asks_about_changes_from_outside(cx: &mut TestAppContext) {
+    let (fixture, mut cx) = Fixture::new(cx);
+    let cx = &mut cx;
+    let path = fixture.write("work/a.txt", "eins");
+    fixture.update(cx, |workspace, window, cx| {
+        workspace.open_file(path, window, cx)
+    });
+    fixture.type_at_end(" getippt", cx);
+    std::thread::sleep(Duration::from_millis(20));
+    fixture.write("work/a.txt", "von außen");
+
+    cx.dispatch_action(CloseTab);
+    cx.simulate_prompt_answer("Sichern");
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Abbrechen");
+    cx.run_until_parked();
+    assert_eq!(fixture.read("work/a.txt"), "von außen");
+    assert_eq!(fixture.texts(cx), ["eins getippt"], "der Tab bleibt offen");
+
+    cx.dispatch_action(CloseTab);
+    cx.simulate_prompt_answer("Sichern");
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Überschreiben");
+    cx.run_until_parked();
+    assert_eq!(fixture.read("work/a.txt"), "eins getippt");
+    assert!(fixture.texts(cx).is_empty(), "der Tab ist geschlossen");
+}
+
+#[gpui::test]
+fn saving_from_the_quit_prompt_asks_about_changes_from_outside(cx: &mut TestAppContext) {
+    let (fixture, mut cx) = Fixture::new(cx);
+    let cx = &mut cx;
+    let path = fixture.write("work/a.txt", "eins");
+    fixture.update(cx, |workspace, window, cx| {
+        workspace.open_file(path, window, cx)
+    });
+    fixture.type_at_end(" getippt", cx);
+    std::thread::sleep(Duration::from_millis(20));
+    fixture.write("work/a.txt", "von außen");
+
+    cx.dispatch_action(Quit);
+    cx.simulate_prompt_answer("Sichern");
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Abbrechen");
+    cx.run_until_parked();
+    assert_eq!(fixture.read("work/a.txt"), "von außen");
+    assert_eq!(fixture.dirty(cx), [true]);
+}
